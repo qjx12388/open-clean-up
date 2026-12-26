@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+*"
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. 0.0.1); defaults to Cargo.toml workspace version"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish macOS Release
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-release-universal
+
+      - name: Resolve and validate release tag against Cargo.toml
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(python3 -c '
+          import re
+          text = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", text)
+          assert m, "could not find [workspace.package] version in Cargo.toml"
+          print(m.group(1))
+          ')"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            RAW_TAG="$INPUT_TAG"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            RAW_TAG="$GITHUB_REF_NAME"
+          else
+            RAW_TAG="$CARGO_VERSION"
+          fi
+
+          TAG_VERSION="${RAW_TAG#v}"
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "ERROR: release tag '$RAW_TAG' (version '$TAG_VERSION') does not match Cargo.toml workspace version '$CARGO_VERSION'" >&2
+            exit 1
+          fi
+
+          echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$TAG_VERSION" >> "$GITHUB_ENV"
+          echo "Validated release tag=$RAW_TAG version=$TAG_VERSION"
+
+      - name: Lint and test workspace
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace -- --nocapture
+
+      - name: Build aarch64-apple-darwin release binary
+        run: cargo build --release --target aarch64-apple-darwin
+
+      - name: Build x86_64-apple-darwin release binary
+        run: cargo build --release --target x86_64-apple-darwin
+
+      - name: Assemble and verify universal binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/open-clean-up \
+            target/x86_64-apple-darwin/release/open-clean-up \
+            -output dist/universal/open-clean-up
+          chmod +x dist/universal/open-clean-up
+          lipo -info dist/universal/open-clean-up
+          ./target/aarch64-apple-darwin/release/open-clean-up --version
+          ./dist/universal/open-clean-up --version
+
+      - name: Package tarballs and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage_and_pack() {
+            local arch="$1"
+            local bin_path="$2"
+            local stage="dist/stage-${arch}"
+            local archive="dist/open-clean-up-${VERSION}-${arch}.tar.gz"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            cp "$bin_path" "$stage/open-clean-up"
+            chmod +x "$stage/open-clean-up"
+            if [ -f README.md ]; then
+              cp README.md "$stage/README.md"
+              COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" open-clean-up README.md
+            else
+              COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" open-clean-up
+            fi
+          }
+
+          stage_and_pack "aarch64-apple-darwin" "target/aarch64-apple-darwin/release/open-clean-up"
+          stage_and_pack "x86_64-apple-darwin" "target/x86_64-apple-darwin/release/open-clean-up"
+          stage_and_pack "universal-apple-darwin" "dist/universal/open-clean-up"
+
+          (
+            cd dist
+            shasum -a 256 open-clean-up-*.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          cat > dist/release-notes.md <<EOF
+          ## Prebuilt macOS Binaries (\`${VERSION}\`)
+
+          | Target | Archive |
+          |---|---|
+          | Apple Silicon (M1–M4) | \`open-clean-up-${VERSION}-aarch64-apple-darwin.tar.gz\` |
+          | Intel Mac | \`open-clean-up-${VERSION}-x86_64-apple-darwin.tar.gz\` |
+          | Universal (arm64 + x86_64) | \`open-clean-up-${VERSION}-universal-apple-darwin.tar.gz\` |
+
+          ### Quick Install & Checksum Verification
+
+          \`\`\`bash
+          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/open-clean-up-${VERSION}-universal-apple-darwin.tar.gz"
+          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS.txt"
+          shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+          tar -xzf "open-clean-up-${VERSION}-universal-apple-darwin.tar.gz"
+          sudo install -m 0755 open-clean-up /usr/local/bin/open-clean-up
+          open-clean-up --version
+          \`\`\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              dist/open-clean-up-*.tar.gz \
+              dist/SHA256SUMS.txt \
+              --clobber
+          elif [ "$EVENT_NAME" = "push" ]; then
+            gh release create "$RELEASE_TAG" \
+              dist/open-clean-up-*.tar.gz \
+              dist/SHA256SUMS.txt \
+              --verify-tag \
+              --title "open-clean-up ${RELEASE_TAG}" \
+              --notes-file dist/release-notes.md \
+              --generate-notes
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/open-clean-up-*.tar.gz \
+              dist/SHA256SUMS.txt \
+              --title "open-clean-up ${RELEASE_TAG}" \
+              --notes-file dist/release-notes.md \
+              --generate-notes
+          fi
