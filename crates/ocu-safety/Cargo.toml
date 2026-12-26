@@ -1,0 +1,17 @@
+[package]
+name = "ocu-safety"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ocu-sys.workspace = true
+rustc-hash.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
