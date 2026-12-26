@@ -4,6 +4,7 @@ members = [
     "crates/ocu-sys",
     "crates/ocu-safety",
     "crates/ocu-core",
+    "crates/ocu-cli",
 ]
 
 [workspace.package]
