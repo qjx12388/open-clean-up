@@ -1,0 +1,191 @@
+//! User configuration loading for `open-clean-up`.
+//!
+//! Configuration lives at `$XDG_CONFIG_HOME/open-clean-up/config.toml` or
+//! `~/.config/open-clean-up/config.toml`.
+//!
+//! **Safety guarantee**: `protect_paths` is strictly **append-only** — it only adds entries to
+//! `PolicyRoots::extra_protected` and can NEVER weaken or clear `ocu_safety::HardDenylist`.
+
+use crate::CoreError;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Default minimum size threshold (MiB) for Large & Old Files discovery.
+pub const DEFAULT_MIN_LARGE_MB: u64 = 100;
+
+/// Default age threshold (days) for Large & Old Files discovery.
+pub const DEFAULT_OLD_DAYS: u64 = 90;
+
+const fn default_min_large_mb() -> u64 {
+    DEFAULT_MIN_LARGE_MB
+}
+
+const fn default_old_days() -> u64 {
+    DEFAULT_OLD_DAYS
+}
+
+/// Persistent user configuration parsed from `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    /// Additional user paths to protect from scanning and deletion.
+    /// Append-only: added on top of `ocu_safety::HardDenylist`, never replaces or weakens it.
+    #[serde(default)]
+    pub protect_paths: Vec<PathBuf>,
+
+    /// Cleanup rule IDs to permanently exclude from rule scans.
+    #[serde(default)]
+    pub exclude_rules: Vec<String>,
+
+    /// Default minimum file size (in MiB) for large/old file queries.
+    #[serde(default = "default_min_large_mb")]
+    pub default_min_large_mb: u64,
+
+    /// Default minimum age (in days) for large/old file queries.
+    #[serde(default = "default_old_days")]
+    pub default_old_days: u64,
+
+    /// Optional override for the append-only audit & restore journal directory.
+    #[serde(default)]
+    pub audit_dir: Option<PathBuf>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            protect_paths: Vec::new(),
+            exclude_rules: Vec::new(),
+            default_min_large_mb: DEFAULT_MIN_LARGE_MB,
+            default_old_days: DEFAULT_OLD_DAYS,
+            audit_dir: None,
+        }
+    }
+}
+
+/// Resolve the default configuration file path:
+/// `$XDG_CONFIG_HOME/open-clean-up/config.toml`, falling back to
+/// `$HOME/.config/open-clean-up/config.toml`.
+pub fn config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("open-clean-up").join("config.toml"));
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("open-clean-up")
+            .join("config.toml"),
+    )
+}
+
+/// Default directory for the append-only deletion audit & restore JSONL journals.
+pub fn default_audit_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join("open-clean-up")
+        .join("audit")
+}
+
+/// Expand a leading `~` or `~/...` against `home`.
+pub fn expand_tilde_with_home(path: &Path, home: Option<&Path>) -> PathBuf {
+    let Some(home_dir) = home else {
+        return path.to_path_buf();
+    };
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if s == "~" {
+        return home_dir.to_path_buf();
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return home_dir.join(rest);
+    }
+    path.to_path_buf()
+}
+
+impl AppConfig {
+    /// Load configuration from the default config path.
+    /// If the file does not exist (or `HOME` is unset), returns [`AppConfig::default`].
+    pub fn load_default() -> Result<Self, CoreError> {
+        let Some(path) = config_path() else {
+            return Ok(Self::default());
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => Self::parse_str(&raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Load configuration from an explicit TOML file path.
+    pub fn load_from(path: &Path) -> Result<Self, CoreError> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::parse_str(&raw)
+    }
+
+    /// Parse configuration directly from a TOML string and expand leading `~` paths.
+    pub fn parse_str(raw: &str) -> Result<Self, CoreError> {
+        let mut cfg: Self = toml::from_str(raw)?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        cfg.normalize_paths(home.as_deref());
+        Ok(cfg)
+    }
+
+    /// Normalize/expand `~` prefixes in `protect_paths` and `audit_dir` using `home`.
+    pub fn normalize_paths(&mut self, home: Option<&Path>) {
+        for p in &mut self.protect_paths {
+            *p = expand_tilde_with_home(p, home);
+        }
+        if let Some(dir) = &mut self.audit_dir {
+            *dir = expand_tilde_with_home(dir, home);
+        }
+        // Trim whitespace from excluded rule IDs and drop empty entries.
+        self.exclude_rules.retain_mut(|id| {
+            let trimmed = id.trim();
+            if trimmed.len() != id.len() {
+                *id = trimmed.to_string();
+            }
+            !id.is_empty()
+        });
+    }
+
+    /// Combine config `protect_paths` with additional CLI `--protect` paths.
+    ///
+    /// These paths are passed into `PolicyRoots::from_live_host` / `PolicyRoots::for_sandbox`
+    /// where they are strictly appended to `HardDenylist`.
+    pub fn effective_extra_protected(&self, cli_extra: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(self.protect_paths.len() + cli_extra.len());
+        for p in &self.protect_paths {
+            let expanded = expand_tilde_with_home(p, home);
+            if !out.contains(&expanded) {
+                out.push(expanded);
+            }
+        }
+        for p in cli_extra {
+            let expanded = expand_tilde_with_home(p, home);
+            if !out.contains(&expanded) {
+                out.push(expanded);
+            }
+        }
+        out
+    }
+
+    /// Return `true` if `rule_id` is listed in `exclude_rules` (ASCII case-insensitive).
+    pub fn is_rule_excluded(&self, rule_id: &str) -> bool {
+        self.exclude_rules
+            .iter()
+            .any(|excluded| excluded.eq_ignore_ascii_case(rule_id))
+    }
+
+    /// Resolve the effective audit journal directory for `home`.
+    pub fn resolved_audit_dir(&self, home: &Path) -> PathBuf {
+        self.audit_dir
+            .as_deref()
+            .map(|p| expand_tilde_with_home(p, Some(home)))
+            .unwrap_or_else(|| default_audit_dir(home))
+    }
+}

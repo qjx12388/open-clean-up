@@ -7,9 +7,13 @@
 //! and all safety invariants live in `ocu-safety`.
 
 pub mod analyzer;
+pub mod apps;
 pub mod audit;
+pub mod config;
 pub mod dupes;
 pub mod executor;
+pub mod maintenance;
+pub mod rules;
 pub mod scanner;
 
 use ocu_safety::{BlockedReason, SafetyError};
