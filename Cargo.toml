@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ocu-sys",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ocu-sys = { path = "crates/ocu-sys" }
+ocu-safety = { path = "crates/ocu-safety" }
+ocu-core = { path = "crates/ocu-core" }
+
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSFileManager",
+    "NSURL",
+    "NSString",
+    "NSError",
+    "NSDictionary",
+    "NSValue",
+    "NSArray",
+] }
+rayon = "1.12"
+crossbeam-channel = "0.5"
+rustc-hash = "2.1"
+unicode-normalization = "0.1"
+plist = "1.11"
+blake3 = "1.8"
+memmap2 = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.9"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+clap = { version = "4.6", features = ["derive"] }
+ratatui = "0.30"
+crossterm = "0.29"
+criterion = "0.8"
+tempfile = "3"
