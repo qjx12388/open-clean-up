@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ocu-sys",
     "crates/ocu-safety",
+    "crates/ocu-core",
 ]
 
 [workspace.package]

@@ -1,0 +1,29 @@
+[package]
+name = "ocu-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ocu-sys.workspace = true
+ocu-safety.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+rustc-hash.workspace = true
+plist.workspace = true
+blake3.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "apfs_bench"
+harness = false
