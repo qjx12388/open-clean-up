@@ -2,7 +2,8 @@
 //! keyboard shortcuts, and 0%-idle-CPU background channel poller.
 
 use crate::state::{
-    GuiAction, GuiState, NavSection, PendingConfirmation, RefreshHint, format_bytes,
+    GuiAction, GuiState, NavSection, PendingConfirmation, RefreshHint, display_path, format_bytes,
+    format_count, format_plural,
 };
 use crate::theme::{
     self, ACCENT_BLUE, BG_BACKDROP, BG_CARD_HOVER, BG_INPUT, BG_SIDEBAR, BG_SURFACE,
@@ -192,12 +193,24 @@ impl CleanUpApp {
         cx.notify();
     }
 
-    pub fn select_app(&mut self, idx: usize, cx: &mut Context<Self>) {
+    pub fn select_app(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(app) = self.state.installed_apps.get(idx).cloned() else {
             return;
         };
+        self.app_search_focused = false;
+        window.focus(&self.focus_handle);
         self.state.selected_app = Some(idx);
         self.state.active_footprint = None;
+        if app.is_system_or_restricted {
+            self.state.footprint_loading = false;
+            self.state.clear_error();
+            self.state.status_message = format!(
+                "{} is protected by macOS/SIP (Uninstall & Reset disabled).",
+                app.display_name
+            );
+            cx.notify();
+            return;
+        }
         self.state.footprint_loading = true;
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
         self.state
@@ -216,8 +229,10 @@ impl CleanUpApp {
     pub fn trigger_analyze_disk(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
         let root = self.state.space_root.clone();
-        self.state
-            .begin_busy(format!("Analyzing {}…", root.display()));
+        self.state.begin_busy(format!(
+            "Analyzing {}…",
+            display_path(&root, Some(&self.state.home))
+        ));
         workers::spawn_analyze_disk(Arc::clone(&self.gate), root, cancel, self.tx.clone());
         cx.notify();
     }
@@ -225,8 +240,10 @@ impl CleanUpApp {
     pub fn trigger_large_files_scan(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
         let root = self.state.large_root.clone();
-        self.state
-            .begin_busy(format!("Scanning large files in {}…", root.display()));
+        self.state.begin_busy(format!(
+            "Scanning large files in {}…",
+            display_path(&root, Some(&self.state.home))
+        ));
         workers::spawn_large_files_scan(
             Arc::clone(&self.gate),
             root,
@@ -241,8 +258,10 @@ impl CleanUpApp {
     pub fn trigger_dupes_scan(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
         let root = self.state.dupes_root.clone();
-        self.state
-            .begin_busy(format!("Scanning duplicates in {}…", root.display()));
+        self.state.begin_busy(format!(
+            "Scanning duplicates in {}…",
+            display_path(&root, Some(&self.state.home))
+        ));
         workers::spawn_dupes_scan(
             Arc::clone(&self.gate),
             root,
@@ -631,12 +650,12 @@ impl CleanUpApp {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(mode_pill)
+                    .child(div().flex().child(mode_pill))
                     .child(
                         div()
                             .text_xs()
                             .text_color(c(TEXT_MUTED))
-                            .child("⌘R refresh  •  ⎋ cancel"),
+                            .child("⌘R refresh  •  Esc cancel"),
                     ),
             )
     }
@@ -645,20 +664,27 @@ impl CleanUpApp {
         let section = self.state.active_section;
         let progress_widget = if self.state.busy {
             let detail = match &self.state.last_progress {
-                Some(p) => format!(
+                Some(p) if p.alloc_bytes > 0 => format!(
                     "{}  {} entries • {}",
                     self.state.busy_label,
-                    p.entries_scanned,
+                    format_count(p.entries_scanned),
                     format_bytes(p.alloc_bytes)
+                ),
+                Some(p) => format!(
+                    "{}  {} entries",
+                    self.state.busy_label,
+                    format_count(p.entries_scanned)
                 ),
                 None => self.state.busy_label.clone(),
             };
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap_2p5()
                 .child(
                     div()
+                        .max_w(px(360.))
                         .text_xs()
                         .text_color(c(TIER_MOD))
                         .truncate()
@@ -779,7 +805,7 @@ impl CleanUpApp {
                             .text_xs()
                             .text_color(c(TEXT_PRIMARY))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!("Items: {}", modal.item_count)),
+                            .child(format!("Items: {}", format_count(modal.item_count as u64))),
                     )
                     .when(modal.total_alloc_bytes > 0, |el| {
                         el.child(
@@ -812,6 +838,21 @@ impl CleanUpApp {
                         .text_color(c(TEXT_MUTED))
                         .truncate()
                         .child(p.display().to_string()),
+                );
+            }
+            if modal.item_count > modal.preview_paths.len() {
+                preview = preview.child(
+                    div()
+                        .text_xs()
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!(
+                            "… and {} more",
+                            format_plural(
+                                (modal.item_count - modal.preview_paths.len()) as u64,
+                                "item",
+                                "items"
+                            )
+                        )),
                 );
             }
             card = card.child(preview);
@@ -852,7 +893,7 @@ impl CleanUpApp {
                 .justify_end()
                 .gap_2p5()
                 .child(
-                    theme::button("modal-cancel", "Cancel (⎋)", ButtonVariant::Secondary)
+                    theme::button("modal-cancel", "Cancel (Esc)", ButtonVariant::Secondary)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.cancel_confirmation();
                             cx.notify();
@@ -915,8 +956,11 @@ impl Render for CleanUpApp {
             .flex()
             .items_center()
             .justify_between()
+            .gap_4()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .text_xs()
                     .text_color(c(TEXT_SECONDARY))
                     .truncate()
@@ -957,7 +1001,13 @@ impl Render for CleanUpApp {
             .on_action(cx.listener(|this, _: &RefreshCurrent, _, cx| {
                 this.refresh_current_section(cx);
             }))
-            .on_action(cx.listener(|this, _: &CancelActive, _, cx| {
+            .on_action(cx.listener(|this, _: &CancelActive, window, cx| {
+                if this.state.confirm_modal.is_none() && this.app_search_focused {
+                    this.app_search_focused = false;
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                    return;
+                }
                 this.cancel_active_operation(cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -995,6 +1045,8 @@ impl Render for CleanUpApp {
                                 .gap_3()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(c(TIER_RISKY))
                                         .truncate()
@@ -1024,7 +1076,7 @@ impl Render for CleanUpApp {
     }
 }
 
-/// Bind native macOS keyboard shortcuts (`⌘1`–`⌘6`, `⌘R`, `⎋`, `⌘Q`) on the GPUI `App`.
+/// Bind native macOS keyboard shortcuts (`⌘1`–`⌘6`, `⌘R`, `Esc`, `⌘Q`) on the GPUI `App`.
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new("cmd-q", Quit, None),

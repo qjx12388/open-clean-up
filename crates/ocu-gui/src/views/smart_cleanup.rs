@@ -1,7 +1,9 @@
 //! View 1: Smart Cleanup hero card, filters, scrollable candidate list, inspector, and action bar.
 
 use crate::app::CleanUpApp;
-use crate::state::{SmartCategoryFilter, display_path, format_age, format_bytes};
+use crate::state::{
+    SmartCategoryFilter, display_path, format_age, format_bytes, format_count, format_plural,
+};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_STRONG,
     BORDER_SUBTLE, ButtonVariant, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_INFO,
@@ -33,17 +35,18 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .unwrap_or(0);
 
     // Hero summary card
-    let capacity_ratio = match (visible_bytes, important_free.or(strict_free)) {
-        (v, Some(free)) if free > 0 => (v as f32 / (free as f32 + v as f32)).clamp(0.04, 1.0),
-        (v, _) if v > 0 => 0.25,
-        _ => 0.0,
+    let selection_ratio = if visible_bytes > 0 {
+        (selected_bytes as f32 / visible_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
     };
 
     let mut hero = theme::card()
-        .p_4()
+        .px_4()
+        .py_3()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_1p5()
         .child(
             div()
                 .flex()
@@ -114,7 +117,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                         ),
                 ),
         )
-        .child(theme::storage_bar(capacity_ratio, c(ACCENT_BLUE), 7.));
+        .child(theme::storage_bar(selection_ratio, c(TIER_SAFE), 7.));
 
     if snapshot_count > 0 {
         hero = hero.child(
@@ -247,6 +250,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                 div()
                                     .id(("smart-chk", idx))
                                     .flex_none()
+                                    .p_1()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.toggle_smart_candidate(idx);
@@ -289,9 +293,9 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                             .text_color(c(TEXT_MUTED))
                                             .truncate()
                                             .child(format!(
-                                                "{}  •  {} file(s)",
+                                                "{}  •  {}",
                                                 display_path(&c_item.path, Some(&state.home)),
-                                                c_item.file_count
+                                                format_plural(c_item.file_count, "file", "files")
                                             )),
                                     ),
                             ),
@@ -493,11 +497,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     };
 
     let scan_btn = if busy {
-        theme::button("smart-cancel-btn", "Cancel", ButtonVariant::Secondary).on_click(
-            cx.listener(|this, _, _, cx| {
-                this.cancel_active_operation(cx);
-            }),
-        )
+        theme::button("smart-scanning-btn", "Scanning…", ButtonVariant::Disabled)
     } else {
         theme::button("smart-scan-btn", "Scan", ButtonVariant::Secondary).on_click(cx.listener(
             |this, _, _, cx| {
@@ -563,10 +563,10 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_3p5()
+        .p_3()
         .flex()
         .flex_col()
-        .gap_2p5();
+        .gap_1p5();
 
     if let Some(cand) = state.focused_smart_candidate() {
         let reveal_path = cand.path.clone();
@@ -606,7 +606,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
             .child(inspector_kv("Rule ID", cand.rule_id.clone()))
             .child(inspector_kv("APFS Allocated", format_bytes(cand.alloc_bytes)))
             .child(inspector_kv("Logical Size", format_bytes(cand.logical_bytes)))
-            .child(inspector_kv("Files", cand.file_count.to_string()));
+            .child(inspector_kv("Files", format_count(cand.file_count)));
 
         if let Some(age) = cand.age_secs {
             card = card.child(inspector_kv("Age", format_age(age)));
@@ -684,7 +684,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
 
     if let Some(report) = &state.smart_report {
         card = card
-            .child(div().h(px(1.)).bg(c(BORDER_STRONG)).my_1())
+            .child(div().h(px(1.)).bg(c(BORDER_STRONG)).my_0p5())
             .child(inspector_kv(
                 "Skipped Running",
                 report.skipped_running.len().to_string(),

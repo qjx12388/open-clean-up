@@ -1,7 +1,9 @@
 //! View 2: Installed Applications (footprint, Uninstall/Reset) & Orphaned Leftovers.
 
 use crate::app::CleanUpApp;
-use crate::state::{AppsSubTab, display_path, footprint_kind_label, format_bytes};
+use crate::state::{
+    AppsSubTab, display_path, footprint_kind_label, format_bytes, format_plural,
+};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE,
     ButtonVariant, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY,
@@ -35,7 +37,9 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     "sub-apps",
                     format!("Installed Apps ({})", state.installed_apps.len()),
                     is_apps,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
+                        this.app_search_focused = false;
+                        window.focus(&this.focus_handle);
                         this.state.apps_sub_tab = AppsSubTab::InstalledApps;
                         cx.notify();
                     }),
@@ -44,7 +48,9 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     "sub-orphans",
                     format!("Orphans ({})", state.orphans.len()),
                     !is_apps,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
+                        this.app_search_focused = false;
+                        window.focus(&this.focus_handle);
                         this.state.apps_sub_tab = AppsSubTab::Orphans;
                         cx.notify();
                     }),
@@ -52,11 +58,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         )
         .child(
             if state.busy {
-                theme::button("apps-cancel", "Cancel", ButtonVariant::Secondary).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.cancel_active_operation(cx);
-                    }),
-                )
+                theme::button("apps-refreshing", "Refreshing…", ButtonVariant::Disabled)
             } else {
                 theme::button("apps-refresh", "Refresh Apps & Orphans", ButtonVariant::Secondary)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -193,6 +195,13 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
             )
             .into_any_element()
         }
+    } else if filtered.is_empty() {
+        theme::empty_state(
+            "No matching applications",
+            format!("No installed apps match \"{}\".", state.app_search),
+            None,
+        )
+        .into_any_element()
     } else {
         let mut scroll = div()
             .id("apps-scroll")
@@ -238,8 +247,8 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_app(idx, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_app(idx, window, cx);
                     }))
                     .child(
                         div()
@@ -372,19 +381,40 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
         )
         .child(
             div()
-                .text_xs()
-                .text_color(c(TEXT_MUTED))
-                .truncate()
-                .child(format!(
-                    "Bundle: {}  •  Team: {}  •  v{}",
-                    if selected_app.bundle_id.is_empty() {
-                        "none"
-                    } else {
-                        &selected_app.bundle_id
-                    },
-                    selected_app.team_id.as_deref().unwrap_or("none"),
-                    selected_app.version.as_deref().unwrap_or("?")
-                )),
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(c(TEXT_MUTED))
+                        .truncate()
+                        .child(format!(
+                            "Bundle: {}",
+                            if selected_app.bundle_id.is_empty() {
+                                "none"
+                            } else {
+                                &selected_app.bundle_id
+                            }
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(c(TEXT_MUTED))
+                        .truncate()
+                        .child(format!(
+                            "Team: {}  •  v{}",
+                            selected_app.team_id.as_deref().unwrap_or("none"),
+                            selected_app.version.as_deref().unwrap_or("?")
+                        )),
+                ),
         );
 
     if selected_app.is_system_or_restricted {
@@ -415,9 +445,13 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
         card = card.child(
             div()
                 .flex_1()
+                .w_full()
+                .min_w_0()
+                .px_3()
                 .flex()
                 .items_center()
                 .justify_center()
+                .text_center()
                 .text_xs()
                 .text_color(c(TEXT_SECONDARY))
                 .child("Computing full Library footprint & Team-ID Group Container ref-counts…"),
@@ -442,9 +476,9 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
                         .child(format!(
-                            "Bundle: {}  •  {} item(s)",
+                            "Bundle: {}  •  {}",
                             format_bytes(fp.app.app_bytes),
-                            fp.items.len()
+                            format_plural(fp.items.len() as u64, "item", "items")
                         )),
                 )
                 .child(
@@ -565,6 +599,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
 
     card = card.child(
         div()
+            .mt_auto()
             .pt_1()
             .flex()
             .items_center()
@@ -618,6 +653,12 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                     .border_1()
                     .border_color(c(BORDER_SUBTLE))
                     .hover(|s| s.bg(c(BG_CARD_HOVER)))
+                    .when(orphan.gate_deletable, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.toggle_orphan(idx);
+                            cx.notify();
+                        }))
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -629,16 +670,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                             .gap_2p5()
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                div()
-                                    .id(("orphan-chk", idx))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.toggle_orphan(idx);
-                                        cx.notify();
-                                    }))
-                                    .child(theme::checkbox(checked, !orphan.gate_deletable)),
-                            )
+                            .child(theme::checkbox(checked, !orphan.gate_deletable))
                             .child(theme::tier_pill(tier))
                             .child(
                                 div()
@@ -686,6 +718,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                                     ButtonVariant::Secondary,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     if let Err(err) = workers::reveal_in_finder(&reveal_path) {
                                         this.state.error_banner = Some(err);
                                         cx.notify();

@@ -1,7 +1,7 @@
 //! View 6: Audit & Restore (`RENAME_EXCL`), System Health Doctor, and Opt-in Maintenance.
 
 use crate::app::CleanUpApp;
-use crate::state::{display_path, format_bytes, format_timestamp};
+use crate::state::{display_path, format_bytes, format_plural, format_timestamp};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE, ButtonVariant,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT,
@@ -249,6 +249,21 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                     ),
             );
         }
+        if state.selected_tx_records.len() > 12 {
+            preview = preview.child(
+                div()
+                    .text_xs()
+                    .text_color(c(TEXT_MUTED))
+                    .child(format!(
+                        "… and {} more",
+                        format_plural(
+                            (state.selected_tx_records.len() - 12) as u64,
+                            "record",
+                            "records"
+                        )
+                    )),
+            );
+        }
         card = card.child(preview);
     }
 
@@ -303,7 +318,15 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
             ))
             .child(kv_row(
                 "real_dev (SSV / Data)",
-                format!("{:?} / {:?}", doc.ssv_real_dev, doc.data_real_dev),
+                format!(
+                    "{} / {}",
+                    doc.ssv_real_dev
+                        .map(|d| format!("{d:#x}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                    doc.data_real_dev
+                        .map(|d| format!("{d:#x}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                ),
             ))
             .child(kv_row(
                 "Strict Free Space",
@@ -354,6 +377,21 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                 .gap_0p5();
             for s in doc.local_snapshots.iter().take(6) {
                 snaps = snaps.child(div().text_xs().text_color(c(TEXT_MUTED)).child(s.clone()));
+            }
+            if doc.local_snapshots.len() > 6 {
+                snaps = snaps.child(
+                    div()
+                        .text_xs()
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!(
+                            "… and {} more",
+                            format_plural(
+                                (doc.local_snapshots.len() - 6) as u64,
+                                "snapshot",
+                                "snapshots"
+                            )
+                        )),
+                );
             }
             card = card.child(snaps);
         }
@@ -467,9 +505,16 @@ fn kv_row(key: &str, value: String) -> impl IntoElement {
         .items_center()
         .justify_between()
         .gap_2()
-        .child(div().text_xs().text_color(c(TEXT_MUTED)).child(key.to_string()))
         .child(
             div()
+                .flex_none()
+                .text_xs()
+                .text_color(c(TEXT_MUTED))
+                .child(key.to_string()),
+        )
+        .child(
+            div()
+                .min_w_0()
                 .text_xs()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(c(TEXT_PRIMARY))

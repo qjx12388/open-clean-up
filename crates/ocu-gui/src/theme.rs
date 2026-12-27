@@ -234,6 +234,9 @@ pub fn storage_bar(ratio: f32, fill: Hsla, height_px: f32) -> Div {
 /// Centered empty/loading state card inside content panes.
 pub fn empty_state(title: impl Into<SharedString>, detail: impl Into<SharedString>, action: Option<AnyElement>) -> Div {
     let mut inner = card()
+        .w_full()
+        .max_w(px(420.))
+        .min_w_0()
         .p_6()
         .flex()
         .flex_col()
@@ -242,6 +245,8 @@ pub fn empty_state(title: impl Into<SharedString>, detail: impl Into<SharedStrin
         .gap_2()
         .child(
             div()
+                .w_full()
+                .text_center()
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(c(TEXT_PRIMARY))
@@ -249,6 +254,8 @@ pub fn empty_state(title: impl Into<SharedString>, detail: impl Into<SharedStrin
         )
         .child(
             div()
+                .w_full()
+                .text_center()
                 .text_xs()
                 .text_color(c(TEXT_SECONDARY))
                 .child(detail.into()),
@@ -259,6 +266,8 @@ pub fn empty_state(title: impl Into<SharedString>, detail: impl Into<SharedStrin
     div()
         .flex_1()
         .size_full()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_center()

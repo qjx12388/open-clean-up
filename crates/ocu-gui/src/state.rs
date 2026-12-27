@@ -1637,6 +1637,30 @@ pub fn format_unix_age(ts_secs: i64) -> String {
     }
 }
 
+/// Format an integer count with ASCII thousands separators (e.g. `66_151` -> `"66,151"`).
+pub fn format_count(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Format an integer count with thousands separators and singular/plural noun
+/// (e.g. `1` -> `"1 file"`, `66_151` -> `"66,151 files"`).
+pub fn format_plural(n: u64, singular: &str, plural: &str) -> String {
+    let noun = if n == 1 { singular } else { plural };
+    format!("{} {noun}", format_count(n))
+}
+
 /// Format a UNIX timestamp (seconds) as a UTC calendar string (`YYYY-MM-DD HH:MM:SS UTC`).
 ///
 /// Uses Howard Hinnant's exact civil-from-days integer algorithm (zero external date crates).
@@ -2006,5 +2030,21 @@ mod tests {
         assert!(!state.busy);
         assert!(state.busy_label.is_empty());
         assert!(state.last_progress.is_none());
+    }
+
+    #[test]
+    fn test_format_count_and_format_plural() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(1), "1");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
+        assert_eq!(format_count(66_151), "66,151");
+        assert_eq!(format_count(1_234_567), "1,234,567");
+
+        assert_eq!(format_plural(0, "file", "files"), "0 files");
+        assert_eq!(format_plural(1, "file", "files"), "1 file");
+        assert_eq!(format_plural(2, "file", "files"), "2 files");
+        assert_eq!(format_plural(66_151, "file", "files"), "66,151 files");
+        assert_eq!(format_plural(1_234_567, "entry", "entries"), "1,234,567 entries");
     }
 }

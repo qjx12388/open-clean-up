@@ -1,7 +1,7 @@
 //! View 3: Space Lens APFS disk analyzer with root pills, breadcrumbs, and proportional bars.
 
 use crate::app::CleanUpApp;
-use crate::state::{display_path, format_bytes};
+use crate::state::{display_path, format_bytes, format_count, format_plural};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BORDER_SUBTLE, ButtonVariant,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_RISKY, c,
@@ -35,11 +35,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     }
 
     let scan_btn = if state.busy {
-        theme::button("space-cancel", "Cancel", ButtonVariant::Secondary).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.cancel_active_operation(cx);
-            },
-        ))
+        theme::button("space-analyzing", "Analyzing…", ButtonVariant::Disabled)
     } else {
         theme::button("space-scan", "Analyze", ButtonVariant::Primary).on_click(cx.listener(
             |this, _, _, cx| {
@@ -118,11 +114,11 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     .text_xs()
                     .text_color(c(TEXT_SECONDARY))
                     .child(format!(
-                        "{} allocated  •  {} files  •  {} dirs  •  {} ms",
+                        "{} allocated  •  {}  •  {}  •  {} ms",
                         format_bytes(cur_node.alloc_bytes),
-                        cur_node.file_count,
-                        cur_node.dir_count,
-                        tree.elapsed_ms
+                        format_plural(cur_node.file_count, "file", "files"),
+                        format_plural(cur_node.dir_count, "dir", "dirs"),
+                        format_count(tree.elapsed_ms)
                     )),
             );
 
@@ -224,7 +220,11 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                     div()
                                         .text_xs()
                                         .text_color(c(TEXT_MUTED))
-                                        .child(format!("{} files • {} dirs", node.file_count, node.dir_count)),
+                                        .child(format!(
+                                            "{} • {}",
+                                            format_plural(node.file_count, "file", "files"),
+                                            format_plural(node.dir_count, "dir", "dirs")
+                                        )),
                                 ),
                         )
                         .child(

@@ -34,11 +34,7 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
     }
 
     let scan_btn = if state.busy {
-        theme::button("lg-cancel", "Cancel", ButtonVariant::Secondary).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.cancel_active_operation(cx);
-            },
-        ))
+        theme::button("lg-scanning", "Scanning…", ButtonVariant::Disabled)
     } else {
         theme::button("lg-scan", "Scan Large Files", ButtonVariant::Primary).on_click(cx.listener(
             |this, _, _, cx| {
@@ -152,6 +148,11 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                     .border_1()
                     .border_color(c(BORDER_SUBTLE))
                     .hover(|s| s.bg(c(BG_CARD_HOVER)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_large_file(idx);
+                        cx.notify();
+                    }))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -163,16 +164,7 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                             .gap_2p5()
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                div()
-                                    .id(("lg-chk", idx))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.toggle_large_file(idx);
-                                        cx.notify();
-                                    }))
-                                    .child(theme::checkbox(checked, false)),
-                            )
+                            .child(theme::checkbox(checked, false))
                             .child(
                                 div()
                                     .flex()
@@ -219,6 +211,7 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                             .child(
                                 theme::button(("lg-rev", idx), "Reveal", ButtonVariant::Secondary)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         if let Err(err) = workers::reveal_in_finder(&reveal_path) {
                                             this.state.error_banner = Some(err);
                                             cx.notify();
@@ -336,11 +329,7 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
     }
 
     let scan_btn = if state.busy {
-        theme::button("dp-cancel", "Cancel", ButtonVariant::Secondary).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.cancel_active_operation(cx);
-            },
-        ))
+        theme::button("dp-scanning", "Scanning…", ButtonVariant::Disabled)
     } else {
         theme::button("dp-scan", "Scan Duplicates", ButtonVariant::Primary).on_click(cx.listener(
             |this, _, _, cx| {
@@ -440,7 +429,6 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                     let reveal_path = file.path.clone();
 
                     let file_row_id = SharedString::from(format!("dp-file-{g_idx}-{f_idx}"));
-                    let chk_id = SharedString::from(format!("dp-chk-{g_idx}-{f_idx}"));
                     let rev_id = SharedString::from(format!("dp-rev-{g_idx}-{f_idx}"));
 
                     card = card.child(
@@ -450,6 +438,19 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                             .py_1p5()
                             .rounded_md()
                             .bg(c(BG_INPUT))
+                            .when(!is_last_remaining, |el| el.cursor_pointer())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_last_remaining {
+                                    this.state.status_message =
+                                        "At least 1 copy must be kept in every duplicate group."
+                                            .to_string();
+                                } else if let Err(err) =
+                                    this.state.toggle_duplicate(g_idx, f_idx)
+                                {
+                                    this.state.status_message = err.to_string();
+                                }
+                                cx.notify();
+                            }))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -461,23 +462,7 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                                     .gap_2()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(
-                                        div()
-                                            .id(chk_id)
-                                            .cursor_pointer()
-                                            .when(!is_last_remaining, |el| {
-                                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Err(err) =
-                                                        this.state.toggle_duplicate(g_idx, f_idx)
-                                                    {
-                                                        this.state.error_banner =
-                                                            Some(err.to_string());
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                            })
-                                            .child(theme::checkbox(checked, is_last_remaining)),
-                                    )
+                                    .child(theme::checkbox(checked, is_last_remaining))
                                     .when(is_last_remaining, |el| {
                                         el.child(theme::pill_badge(
                                             "KEEP",
@@ -520,6 +505,7 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                                     .child(
                                         theme::button(rev_id, "Reveal", ButtonVariant::Secondary)
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 if let Err(err) =
                                                     workers::reveal_in_finder(&reveal_path)
                                                 {
@@ -577,6 +563,28 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
         theme::button("dp-trash", action_label, ButtonVariant::Disabled)
     };
 
+    let has_dupes = state.dupes_report.as_ref().is_some_and(|r| !r.groups.is_empty());
+    let keep_newest_btn = if has_dupes {
+        theme::button(
+            "dp-keep-newest",
+            "Select Extras (Keep Newest)",
+            ButtonVariant::Secondary,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            let n = this.state.select_duplicate_extras_keep_newest();
+            this.state.status_message = format!(
+                "Selected {n} older duplicate copy/copies while keeping the newest copy per group."
+            );
+            cx.notify();
+        }))
+    } else {
+        theme::button(
+            "dp-keep-newest",
+            "Select Extras (Keep Newest)",
+            ButtonVariant::Disabled,
+        )
+    };
+
     let action_bar = theme::card()
         .px_3()
         .py_2p5()
@@ -588,20 +596,7 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    theme::button(
-                        "dp-keep-newest",
-                        "Select Extras (Keep Newest)",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let n = this.state.select_duplicate_extras_keep_newest();
-                        this.state.status_message = format!(
-                            "Selected {n} older duplicate copy/copies while keeping the newest copy per group."
-                        );
-                        cx.notify();
-                    })),
-                )
+                .child(keep_newest_btn)
                 .child(
                     theme::button("dp-clear", "Clear", ButtonVariant::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
