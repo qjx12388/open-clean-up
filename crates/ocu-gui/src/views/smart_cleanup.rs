@@ -1,0 +1,720 @@
+//! View 1: Smart Cleanup hero card, filters, scrollable candidate list, inspector, and action bar.
+
+use crate::app::CleanUpApp;
+use crate::state::{SmartCategoryFilter, display_path, format_age, format_bytes};
+use crate::theme::{
+    self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_STRONG,
+    BORDER_SUBTLE, ButtonVariant, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_INFO,
+    TIER_INFO_SOFT, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT, TIER_SAFE, c, ca,
+};
+use crate::workers;
+use gpui::{Context, div, prelude::*, px};
+use ocu_core::executor::ExecutionMode;
+use ocu_safety::SafetyTier;
+
+pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
+    let state = &app.state;
+    let selected_bytes = state.selected_smart_alloc_bytes();
+    let visible_bytes = state.visible_smart_alloc_bytes();
+    let selected_count = state.selected_smart_indices().len();
+    let perm_only_count = state.smart_selected_permanent_only_count();
+    let busy = state.busy;
+
+    let (strict_free, important_free) = state
+        .doctor_report
+        .as_ref()
+        .map(|d| (d.strict_free_bytes, d.important_available_bytes))
+        .unwrap_or((None, None));
+    let snapshot_count = state
+        .smart_report
+        .as_ref()
+        .map(|r| r.local_snapshots.len())
+        .or_else(|| state.doctor_report.as_ref().map(|d| d.local_snapshots.len()))
+        .unwrap_or(0);
+
+    // Hero summary card
+    let capacity_ratio = match (visible_bytes, important_free.or(strict_free)) {
+        (v, Some(free)) if free > 0 => (v as f32 / (free as f32 + v as f32)).clamp(0.04, 1.0),
+        (v, _) if v > 0 => 0.25,
+        _ => 0.0,
+    };
+
+    let mut hero = theme::card()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(TEXT_SECONDARY))
+                                .child("RECLAIMABLE (APFS ALLOCATED)"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(format_bytes(visible_bytes)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(TIER_SAFE))
+                                        .child(format!(
+                                            "{selected_count} selected ({})",
+                                            format_bytes(selected_bytes)
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(format!(
+                                    "Strict Free: {}",
+                                    strict_free
+                                        .map(format_bytes)
+                                        .unwrap_or_else(|| "—".to_string())
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(TEXT_MUTED))
+                                .child(format!(
+                                    "Finder Available: {}",
+                                    important_free
+                                        .map(format_bytes)
+                                        .unwrap_or_else(|| "—".to_string())
+                                )),
+                        ),
+                ),
+        )
+        .child(theme::storage_bar(capacity_ratio, c(ACCENT_BLUE), 7.));
+
+    if snapshot_count > 0 {
+        hero = hero.child(
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(ca(TIER_MOD_SOFT))
+                .border_1()
+                .border_color(c(TIER_MOD).opacity(0.4))
+                .text_xs()
+                .text_color(c(TIER_MOD))
+                .child(format!(
+                    "{snapshot_count} APFS local snapshot(s) active — deleted blocks may remain in Purgeable space until thinned."
+                )),
+        );
+    }
+
+    // Filter row: category pills + max-tier selector
+    let mut cat_row = div().flex().flex_wrap().items_center().gap_1p5();
+    for &cat in SmartCategoryFilter::ALL {
+        let active = state.smart_category == cat;
+        cat_row = cat_row.child(
+            theme::filter_chip(("cat", cat as usize), cat.label(), active).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.state.set_smart_category(cat);
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
+    let tier_options = [
+        (SafetyTier::Safe, "Safe"),
+        (SafetyTier::Moderate, "Moderate"),
+        (SafetyTier::Risky, "Risky"),
+    ];
+    let mut tier_row = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Max Tier:"));
+    for (i, &(tier, label)) in tier_options.iter().enumerate() {
+        let active = state.smart_max_tier == tier;
+        tier_row = tier_row.child(
+            theme::filter_chip(("tier", i), label, active).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.state.set_smart_max_tier(tier);
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
+    let filters_bar = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(cat_row)
+        .child(tier_row);
+
+    // Main split: scrollable list + right inspector
+    let visible_indices = state.filtered_smart_candidate_indices();
+    let manual_indices = state.filtered_smart_manual_indices();
+
+    let list_panel = if let Some(report) = &state.smart_report {
+        if visible_indices.is_empty() && manual_indices.is_empty() {
+            theme::empty_state(
+                "No items match these filters",
+                "Try expanding Max Tier to Moderate/Risky or selecting All categories.",
+                None,
+            )
+            .into_any_element()
+        } else {
+            let mut scroll = div()
+                .id("smart-list-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1();
+
+            for &idx in &visible_indices {
+                let c_item = &report.candidates[idx];
+                let checked = state.smart_selected.contains(&idx);
+                let focused = state.smart_focused == Some(idx);
+                let perm_skip = state.delete_mode == ExecutionMode::Trash && c_item.permanent_only;
+
+                let row_bg = if focused {
+                    c(BG_CARD_SELECTED)
+                } else {
+                    c(BG_CARD)
+                };
+                let border_col = if focused {
+                    c(ACCENT_BLUE).opacity(0.65)
+                } else {
+                    c(BORDER_SUBTLE)
+                };
+
+                let row = div()
+                    .id(("smart-cand", idx))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(row_bg)
+                    .border_1()
+                    .border_color(border_col)
+                    .hover(|s| s.bg(c(BG_CARD_HOVER)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2p5()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.smart_focused = Some(idx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .id(("smart-chk", idx))
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.toggle_smart_candidate(idx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }))
+                                    .child(theme::checkbox(checked, false)),
+                            )
+                            .child(theme::tier_pill(c_item.tier))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(c(TEXT_PRIMARY))
+                                                    .truncate()
+                                                    .child(c_item.rule_name.clone()),
+                                            )
+                                            .when(perm_skip, |el| {
+                                                el.child(theme::pill_badge(
+                                                    "PERM ONLY",
+                                                    c(TIER_MOD),
+                                                    ca(TIER_MOD_SOFT),
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c(TEXT_MUTED))
+                                            .truncate()
+                                            .child(format!(
+                                                "{}  •  {} file(s)",
+                                                display_path(&c_item.path, Some(&state.home)),
+                                                c_item.file_count
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(format_bytes(c_item.alloc_bytes)),
+                    );
+
+                scroll = scroll.child(row);
+            }
+
+            if !manual_indices.is_empty() {
+                scroll = scroll.child(
+                    div()
+                        .mt_3()
+                        .mb_1()
+                        .px_1()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_SECONDARY))
+                        .child("Manual / Informational Items (never auto-deleted)"),
+                );
+                for &m_idx in &manual_indices {
+                    let m = &report.manual_items[m_idx];
+                    scroll = scroll.child(
+                        theme::card()
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(theme::tier_pill(SafetyTier::Manual))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(c(TEXT_SECONDARY))
+                                                    .truncate()
+                                                    .child(m.rule_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c(TEXT_MUTED))
+                                                    .truncate()
+                                                    .child(
+                                                        m.command_hint
+                                                            .clone()
+                                                            .unwrap_or_else(|| m.description.clone()),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(format_bytes(m.alloc_bytes)),
+                            ),
+                    );
+                }
+            }
+            scroll.into_any_element()
+        }
+    } else if busy {
+        theme::empty_state(
+            "Scanning macOS caches and developer artifacts…",
+            "Using parallel getattrlistbulk(2) with dataless iCloud protection active.",
+            None,
+        )
+        .into_any_element()
+    } else {
+        theme::empty_state(
+            "No Smart Scan results yet",
+            "Click Scan to inspect regenerable caches, logs, dev caches, and browser caches.",
+            Some(
+                theme::button("smart-empty-scan", "Run Smart Scan", ButtonVariant::Primary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_smart_scan(cx);
+                    }))
+                    .into_any_element(),
+            ),
+        )
+        .into_any_element()
+    };
+
+    // Right inspector panel
+    let inspector = render_inspector(app, cx);
+
+    let split = div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .gap_3()
+        .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(list_panel))
+        .child(div().w(px(300.)).flex_none().min_h_0().flex().flex_col().child(inspector));
+
+    // Bottom action bar
+    let trash_active = state.delete_mode == ExecutionMode::Trash;
+    let mode_toggle = div()
+        .flex()
+        .items_center()
+        .bg(c(BG_INPUT))
+        .border_1()
+        .border_color(c(BORDER_SUBTLE))
+        .rounded_md()
+        .p(px(2.))
+        .gap(px(2.))
+        .child(
+            div()
+                .id("mode-trash")
+                .px_2p5()
+                .py(px(4.))
+                .rounded(px(4.))
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .bg(if trash_active { c(TIER_SAFE) } else { ca(0) })
+                .text_color(if trash_active {
+                    gpui::white()
+                } else {
+                    c(TEXT_SECONDARY)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.set_delete_mode(ExecutionMode::Trash);
+                    cx.notify();
+                }))
+                .child("Move to Trash"),
+        )
+        .child(
+            div()
+                .id("mode-perm")
+                .px_2p5()
+                .py(px(4.))
+                .rounded(px(4.))
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .bg(if !trash_active { c(TIER_RISKY) } else { ca(0) })
+                .text_color(if !trash_active {
+                    gpui::white()
+                } else {
+                    c(TEXT_SECONDARY)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.set_delete_mode(ExecutionMode::Permanent);
+                    cx.notify();
+                }))
+                .child("Permanent"),
+        );
+
+    let can_clean = !busy && selected_count > 0;
+    let clean_label = if perm_only_count > 0 && trash_active {
+        format!(
+            "Clean ({} eligible)",
+            selected_count.saturating_sub(perm_only_count)
+        )
+    } else if selected_count > 0 {
+        format!("Clean Selected ({selected_count})")
+    } else {
+        "Clean Selected".to_string()
+    };
+
+    let clean_btn = if can_clean {
+        let variant = if trash_active {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Danger
+        };
+        theme::button("smart-clean-btn", clean_label, variant).on_click(cx.listener(
+            |this, _, _, cx| {
+                if let Err(err) = this.state.stage_smart_cleanup_confirmation() {
+                    this.state.error_banner = Some(err.to_string());
+                }
+                cx.notify();
+            },
+        ))
+    } else {
+        theme::button("smart-clean-btn", clean_label, ButtonVariant::Disabled)
+    };
+
+    let scan_btn = if busy {
+        theme::button("smart-cancel-btn", "Cancel", ButtonVariant::Secondary).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.cancel_active_operation(cx);
+            }),
+        )
+    } else {
+        theme::button("smart-scan-btn", "Scan", ButtonVariant::Secondary).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.trigger_smart_scan(cx);
+            },
+        ))
+    };
+
+    let action_bar = theme::card()
+        .px_3()
+        .py_2p5()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(scan_btn)
+                .child(
+                    theme::button("smart-select-safe", "Select All Safe", ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.select_all_safe_smart();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    theme::button("smart-clear", "Clear", ButtonVariant::Secondary).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.clear_smart_selection();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(mode_toggle)
+                .child(clean_btn),
+        );
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(hero)
+        .child(filters_bar)
+        .child(split)
+        .child(action_bar)
+}
+
+fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
+    let state = &app.state;
+    let mut card = theme::card()
+        .id("smart-inspector")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_3p5()
+        .flex()
+        .flex_col()
+        .gap_2p5();
+
+    if let Some(cand) = state.focused_smart_candidate() {
+        let reveal_path = cand.path.clone();
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(theme::tier_pill(cand.tier))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c(TEXT_MUTED))
+                            .child(cand.category.as_str()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(cand.rule_name.clone()),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(c(BG_INPUT))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .text_xs()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(cand.path.display().to_string()),
+            )
+            .child(inspector_kv("Rule ID", cand.rule_id.clone()))
+            .child(inspector_kv("APFS Allocated", format_bytes(cand.alloc_bytes)))
+            .child(inspector_kv("Logical Size", format_bytes(cand.logical_bytes)))
+            .child(inspector_kv("Files", cand.file_count.to_string()));
+
+        if let Some(age) = cand.age_secs {
+            card = card.child(inspector_kv("Age", format_age(age)));
+        }
+        if cand.permanent_only {
+            card = card.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ca(TIER_MOD_SOFT))
+                    .border_1()
+                    .border_color(c(TIER_MOD).opacity(0.4))
+                    .text_xs()
+                    .text_color(c(TIER_MOD))
+                    .child("Requires Permanent Delete — skipped automatically in Trash mode."),
+            );
+        }
+        if cand.fda_required {
+            card = card.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ca(TIER_INFO_SOFT))
+                    .text_xs()
+                    .text_color(c(TIER_INFO))
+                    .child("May require Full Disk Access for complete visibility."),
+            );
+        }
+        if let Some(warn) = &cand.running_app_warning {
+            card = card.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ca(TIER_RISKY_SOFT))
+                    .text_xs()
+                    .text_color(c(TIER_RISKY))
+                    .child(format!("Running app detected: {warn}")),
+            );
+        }
+        if let Some(hint) = &cand.manual_hint {
+            card = card.child(inspector_kv("Note", hint.clone()));
+        }
+
+        card = card.child(
+            div().mt_1().child(
+                theme::button("smart-reveal", "Reveal in Finder", ButtonVariant::Secondary)
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = workers::reveal_in_finder(&reveal_path) {
+                            this.state.error_banner = Some(err);
+                            cx.notify();
+                        }
+                    })),
+            ),
+        );
+    } else {
+        card = card
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT_PRIMARY))
+                    .child("Inspector"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child("Click any candidate row to inspect its canonical path, APFS allocated bytes, and safety metadata."),
+            );
+    }
+
+    if let Some(report) = &state.smart_report {
+        card = card
+            .child(div().h(px(1.)).bg(c(BORDER_STRONG)).my_1())
+            .child(inspector_kv(
+                "Skipped Running",
+                report.skipped_running.len().to_string(),
+            ))
+            .child(inspector_kv(
+                "Skipped Permissions",
+                report.skipped_permission_denied.len().to_string(),
+            ))
+            .child(inspector_kv(
+                "Scan Elapsed",
+                format!("{} ms", report.elapsed_ms),
+            ));
+    }
+
+    card
+}
+
+fn inspector_kv(key: &str, value: String) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child(key.to_string()))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(c(TEXT_PRIMARY))
+                .truncate()
+                .child(value),
+        )
+}
