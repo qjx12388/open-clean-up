@@ -1,0 +1,1932 @@
+//! Pure GPUI-independent application state, selection invariants, confirmation staging,
+//! and display formatters for the `open-clean-up` macOS desktop GUI.
+
+use crate::workers::WorkerMessage;
+use ocu_core::analyzer::{DirNode, DiskTree, FileCandidate};
+use ocu_core::apps::{AppFootprint, FootprintKind, InstalledApp, OrphanEntry};
+use ocu_core::audit::{AuditRecord, RestoreReport, TransactionSummary};
+use ocu_core::config::AppConfig;
+use ocu_core::dupes::{DuplicateFile, DuplicateReport};
+use ocu_core::executor::{ExecutionMode, ExecutionReport};
+use ocu_core::maintenance::{DoctorReport, MaintenanceAction, MaintenanceResult};
+use ocu_core::rules::{RuleCategory, ScanCandidate, ScanReport};
+use ocu_core::scanner::ScanProgress;
+use ocu_safety::SafetyTier;
+use ocu_sys::constants::EF_MAY_SHARE_BLOCKS;
+use ocu_sys::fs_ops::current_uid;
+use rustc_hash::FxHashSet;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_CONFIRM_PREVIEW_PATHS: usize = 8;
+
+/// Top-level sidebar navigation sections in the desktop GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NavSection {
+    SmartCleanup,
+    AppsOrphans,
+    SpaceLens,
+    LargeFiles,
+    Duplicates,
+    RestoreDoctor,
+}
+
+impl NavSection {
+    pub const ALL: &'static [Self] = &[
+        Self::SmartCleanup,
+        Self::AppsOrphans,
+        Self::SpaceLens,
+        Self::LargeFiles,
+        Self::Duplicates,
+        Self::RestoreDoctor,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SmartCleanup => "Smart Cleanup",
+            Self::AppsOrphans => "Apps & Orphans",
+            Self::SpaceLens => "Space Lens",
+            Self::LargeFiles => "Large & Old Files",
+            Self::Duplicates => "Duplicates",
+            Self::RestoreDoctor => "Restore & Doctor",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::SmartCleanup => "Scan regenerable caches, logs, developer artifacts, and browser caches",
+            Self::AppsOrphans => "Inspect complete app footprints, uninstall cleanly, and clean leftovers",
+            Self::SpaceLens => "Drill down into APFS directory usage without retaining millions of file paths",
+            Self::LargeFiles => "Find the largest and oldest non-dataless files in any folder",
+            Self::Duplicates => "4-stage BLAKE3 duplicate detection with APFS clone & hardlink protection",
+            Self::RestoreDoctor => "Undo Trash transactions safely via RENAME_EXCL and run host diagnostics",
+        }
+    }
+}
+
+/// Active sub-tab inside [`NavSection::AppsOrphans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppsSubTab {
+    InstalledApps,
+    Orphans,
+}
+
+impl AppsSubTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InstalledApps => "Installed Apps",
+            Self::Orphans => "Orphaned Leftovers",
+        }
+    }
+}
+
+/// Category filter chips for [`NavSection::SmartCleanup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SmartCategoryFilter {
+    All,
+    SystemUserJunk,
+    Developer,
+    Browsers,
+    Trash,
+}
+
+impl SmartCategoryFilter {
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::SystemUserJunk,
+        Self::Developer,
+        Self::Browsers,
+        Self::Trash,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::SystemUserJunk => "System & User",
+            Self::Developer => "Developer",
+            Self::Browsers => "Browsers",
+            Self::Trash => "Trash",
+        }
+    }
+
+    pub const fn matches(self, category: RuleCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::SystemUserJunk => matches!(category, RuleCategory::SystemUserJunk),
+            Self::Developer => matches!(category, RuleCategory::Developer),
+            Self::Browsers => matches!(category, RuleCategory::Browsers),
+            Self::Trash => matches!(category, RuleCategory::Trash),
+        }
+    }
+}
+
+/// Concrete mutation action staged behind a [`PendingConfirmation`] modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuiAction {
+    CleanSmart(Vec<usize>),
+    UninstallApp { app_index: usize, reset_only: bool },
+    CleanOrphans(Vec<usize>),
+    TrashSpaceLensDir(u32),
+    TrashLargeFiles(Vec<usize>),
+    TrashDuplicates(Vec<(usize, usize)>),
+    RestoreTransaction(String),
+    RunMaintenance(MaintenanceAction),
+}
+
+/// Modal confirmation descriptor shown before any mutating operation runs.
+///
+/// The UI must always treat **Cancel** as the default action and only execute
+/// [`Self::action`] when the user explicitly confirms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConfirmation {
+    pub title: String,
+    pub summary: String,
+    pub mode: ExecutionMode,
+    pub item_count: usize,
+    pub total_alloc_bytes: u64,
+    pub preview_paths: Vec<PathBuf>,
+    pub has_snapshots: bool,
+    pub action: GuiAction,
+}
+
+impl PendingConfirmation {
+    pub const fn is_permanent(&self) -> bool {
+        matches!(self.mode, ExecutionMode::Permanent)
+    }
+
+    pub const fn mode_badge(&self) -> &'static str {
+        match self.action {
+            GuiAction::RestoreTransaction(_) => "RESTORE (RENAME_EXCL)",
+            GuiAction::RunMaintenance(_) => "SYSTEM MAINTENANCE",
+            _ => match self.mode {
+                ExecutionMode::DryRun => "DRY RUN (NO CHANGES)",
+                ExecutionMode::Trash => "MOVE TO TRASH",
+                ExecutionMode::Permanent => "PERMANENT DELETE",
+            },
+        }
+    }
+}
+
+/// Optional follow-up background refresh recommended after [`GuiState::apply_worker_message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshHint {
+    SmartCleanup,
+    AppsAndOrphans,
+    SpaceLens,
+    LargeFiles,
+    Duplicates,
+    Transactions,
+    Doctor,
+}
+
+/// Complete GPUI-independent application state for `open-clean-up-gui`.
+pub struct GuiState {
+    pub home: PathBuf,
+    pub config: AppConfig,
+    pub active_section: NavSection,
+    pub busy: bool,
+    pub busy_label: String,
+    pub status_message: String,
+    pub error_banner: Option<String>,
+    pub last_progress: Option<ScanProgress>,
+
+    // Smart Cleanup
+    pub smart_report: Option<ScanReport>,
+    pub smart_category: SmartCategoryFilter,
+    pub smart_max_tier: SafetyTier,
+    pub smart_selected: FxHashSet<usize>,
+    pub smart_focused: Option<usize>,
+    pub delete_mode: ExecutionMode,
+
+    // Apps & Orphans
+    pub apps_sub_tab: AppsSubTab,
+    pub installed_apps: Vec<InstalledApp>,
+    pub app_search: String,
+    pub selected_app: Option<usize>,
+    pub active_footprint: Option<AppFootprint>,
+    pub footprint_loading: bool,
+    pub orphans: Vec<OrphanEntry>,
+    pub orphan_selected: FxHashSet<usize>,
+
+    // Space Lens
+    pub space_root: PathBuf,
+    pub disk_tree: Option<DiskTree>,
+    pub current_dir_id: u32,
+    pub space_selected_node: Option<u32>,
+
+    // Large & Old Files
+    pub large_root: PathBuf,
+    pub large_min_mb: u64,
+    pub large_older_days: Option<u64>,
+    pub large_files: Vec<FileCandidate>,
+    pub large_selected: FxHashSet<usize>,
+
+    // Duplicates
+    pub dupes_root: PathBuf,
+    pub dupes_min_mb: u64,
+    pub dupes_report: Option<DuplicateReport>,
+    pub dupes_selected: FxHashSet<(usize, usize)>,
+
+    // Restore & Doctor
+    pub transactions: Vec<TransactionSummary>,
+    pub selected_tx: Option<String>,
+    pub selected_tx_records: Vec<AuditRecord>,
+    pub doctor_report: Option<DoctorReport>,
+
+    // Last operation reports for banners / summary cards
+    pub last_execution_report: Option<ExecutionReport>,
+    pub last_restore_report: Option<RestoreReport>,
+    pub last_maintenance_result: Option<MaintenanceResult>,
+
+    // Explicit confirmation modal (Cancel is always default)
+    pub confirm_modal: Option<PendingConfirmation>,
+}
+
+impl GuiState {
+    /// Construct initial GUI state anchored at `home` with user `config`.
+    ///
+    /// Safety defaults:
+    /// - `delete_mode` is ALWAYS [`ExecutionMode::Trash`] (never `Permanent`).
+    /// - `smart_max_tier` defaults to [`SafetyTier::Safe`].
+    /// - All selections start empty and `confirm_modal` starts `None`.
+    pub fn new(home: PathBuf, config: AppConfig) -> Self {
+        let large_min_mb = config.default_min_large_mb.max(1);
+        Self {
+            space_root: home.clone(),
+            large_root: home.clone(),
+            dupes_root: home.clone(),
+            home,
+            config,
+            active_section: NavSection::SmartCleanup,
+            busy: false,
+            busy_label: String::new(),
+            status_message: "Ready. Choose a section and start a scan (all deletions default to Trash).".to_string(),
+            error_banner: None,
+            last_progress: None,
+
+            smart_report: None,
+            smart_category: SmartCategoryFilter::All,
+            smart_max_tier: SafetyTier::Safe,
+            smart_selected: FxHashSet::default(),
+            smart_focused: None,
+            delete_mode: ExecutionMode::Trash,
+
+            apps_sub_tab: AppsSubTab::InstalledApps,
+            installed_apps: Vec::new(),
+            app_search: String::new(),
+            selected_app: None,
+            active_footprint: None,
+            footprint_loading: false,
+            orphans: Vec::new(),
+            orphan_selected: FxHashSet::default(),
+
+            disk_tree: None,
+            current_dir_id: 0,
+            space_selected_node: None,
+
+            large_min_mb,
+            large_older_days: None,
+            large_files: Vec::new(),
+            large_selected: FxHashSet::default(),
+
+            dupes_min_mb: 1,
+            dupes_report: None,
+            dupes_selected: FxHashSet::default(),
+
+            transactions: Vec::new(),
+            selected_tx: None,
+            selected_tx_records: Vec::new(),
+            doctor_report: None,
+
+            last_execution_report: None,
+            last_restore_report: None,
+            last_maintenance_result: None,
+
+            confirm_modal: None,
+        }
+    }
+
+    /// Mark an asynchronous background task as active.
+    pub fn begin_busy(&mut self, label: impl Into<String>) {
+        self.busy = true;
+        self.busy_label = label.into();
+        self.last_progress = None;
+        self.error_banner = None;
+    }
+
+    /// Dismiss any visible error banner.
+    pub fn clear_error(&mut self) {
+        self.error_banner = None;
+    }
+
+    /// Return `true` if any known scan or doctor report detected APFS local snapshots.
+    pub fn has_local_snapshots(&self) -> bool {
+        self.smart_report
+            .as_ref()
+            .is_some_and(|r| !r.local_snapshots.is_empty())
+            || self
+                .doctor_report
+                .as_ref()
+                .is_some_and(|d| !d.local_snapshots.is_empty())
+    }
+
+    // =========================================================================
+    // Smart Cleanup filtering & selection
+    // =========================================================================
+
+    /// Update the active Smart Cleanup category filter.
+    pub fn set_smart_category(&mut self, category: SmartCategoryFilter) {
+        self.smart_category = category;
+        self.sync_smart_focus();
+    }
+
+    /// Update the maximum visible/selectable Smart Cleanup tier (clamped to `Safe..=Risky`).
+    ///
+    /// Automatically prunes any selected candidates above the new tier so hidden higher-risk
+    /// items can never be silently cleaned.
+    pub fn set_smart_max_tier(&mut self, tier: SafetyTier) {
+        let clamped = match tier {
+            SafetyTier::Safe | SafetyTier::Moderate | SafetyTier::Risky => tier,
+            SafetyTier::Manual | SafetyTier::Blocked => SafetyTier::Risky,
+        };
+        self.smart_max_tier = clamped;
+        if let Some(report) = &self.smart_report {
+            self.smart_selected.retain(|&idx| {
+                report
+                    .candidates
+                    .get(idx)
+                    .is_some_and(|c| c.tier <= clamped)
+            });
+        }
+        self.sync_smart_focus();
+    }
+
+    /// Change deletion execution mode (`Trash`, `Permanent`, or `DryRun`).
+    pub fn set_delete_mode(&mut self, mode: ExecutionMode) {
+        self.delete_mode = mode;
+    }
+
+    /// Indices into `smart_report.candidates` matching the current category and tier filters.
+    pub fn filtered_smart_candidate_indices(&self) -> Vec<usize> {
+        let Some(report) = &self.smart_report else {
+            return Vec::new();
+        };
+        report
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                self.smart_category.matches(c.category)
+                    && c.tier <= self.smart_max_tier
+                    && !matches!(c.tier, SafetyTier::Manual | SafetyTier::Blocked)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Indices into `smart_report.manual_items` matching the current category filter.
+    pub fn filtered_smart_manual_indices(&self) -> Vec<usize> {
+        let Some(report) = &self.smart_report else {
+            return Vec::new();
+        };
+        report
+            .manual_items
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| self.smart_category.matches(m.category))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Toggle selection of a Smart Cleanup candidate index if valid and within `smart_max_tier`.
+    pub fn toggle_smart_candidate(&mut self, idx: usize) {
+        let valid = self.smart_report.as_ref().is_some_and(|r| {
+            r.candidates.get(idx).is_some_and(|c| {
+                c.tier <= self.smart_max_tier
+                    && !matches!(c.tier, SafetyTier::Manual | SafetyTier::Blocked)
+            })
+        });
+        if !valid {
+            return;
+        }
+        if !self.smart_selected.remove(&idx) {
+            self.smart_selected.insert(idx);
+        }
+        self.smart_focused = Some(idx);
+    }
+
+    /// Select all `Safe`-tier candidates in the current category filter.
+    ///
+    /// In `Trash` mode, skips `permanent_only` entries (e.g. `/private/tmp`) so the user sees
+    /// an honest selection total.
+    pub fn select_all_safe_smart(&mut self) -> usize {
+        let Some(report) = &self.smart_report else {
+            return 0;
+        };
+        let trash_mode = self.delete_mode == ExecutionMode::Trash;
+        for (idx, c) in report.candidates.iter().enumerate() {
+            if c.tier == SafetyTier::Safe
+                && self.smart_category.matches(c.category)
+                && !(trash_mode && c.permanent_only)
+            {
+                self.smart_selected.insert(idx);
+            }
+        }
+        self.smart_selected.len()
+    }
+
+    /// Select all currently visible candidates matching `smart_category` and `smart_max_tier`.
+    pub fn select_all_visible_smart(&mut self) -> usize {
+        let trash_mode = self.delete_mode == ExecutionMode::Trash;
+        let indices = self.filtered_smart_candidate_indices();
+        if let Some(report) = &self.smart_report {
+            for idx in indices {
+                if let Some(c) = report.candidates.get(idx)
+                    && !(trash_mode && c.permanent_only)
+                {
+                    self.smart_selected.insert(idx);
+                }
+            }
+        }
+        self.smart_selected.len()
+    }
+
+    /// Clear all Smart Cleanup selections.
+    pub fn clear_smart_selection(&mut self) {
+        self.smart_selected.clear();
+    }
+
+    /// Return sorted valid Smart Cleanup candidate indices currently selected.
+    pub fn selected_smart_indices(&self) -> Vec<usize> {
+        let Some(report) = &self.smart_report else {
+            return Vec::new();
+        };
+        let mut out: Vec<usize> = self
+            .smart_selected
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                report.candidates.get(idx).is_some_and(|c| {
+                    c.tier <= self.smart_max_tier
+                        && !matches!(c.tier, SafetyTier::Manual | SafetyTier::Blocked)
+                })
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Total physical APFS bytes of selected Smart Cleanup candidates.
+    pub fn selected_smart_alloc_bytes(&self) -> u64 {
+        let Some(report) = &self.smart_report else {
+            return 0;
+        };
+        self.selected_smart_indices()
+            .into_iter()
+            .filter_map(|idx| report.candidates.get(idx))
+            .fold(0u64, |acc, c| acc.saturating_add(c.alloc_bytes))
+    }
+
+    /// Total physical APFS bytes of all currently visible Smart Cleanup candidates.
+    pub fn visible_smart_alloc_bytes(&self) -> u64 {
+        let Some(report) = &self.smart_report else {
+            return 0;
+        };
+        self.filtered_smart_candidate_indices()
+            .into_iter()
+            .filter_map(|idx| report.candidates.get(idx))
+            .fold(0u64, |acc, c| acc.saturating_add(c.alloc_bytes))
+    }
+
+    /// Count of selected Smart Cleanup items that require Permanent mode while Trash mode is active.
+    pub fn smart_selected_permanent_only_count(&self) -> usize {
+        if self.delete_mode != ExecutionMode::Trash {
+            return 0;
+        }
+        let Some(report) = &self.smart_report else {
+            return 0;
+        };
+        self.selected_smart_indices()
+            .into_iter()
+            .filter_map(|idx| report.candidates.get(idx))
+            .filter(|c| c.permanent_only)
+            .count()
+    }
+
+    /// Return the currently focused [`ScanCandidate`], if any.
+    pub fn focused_smart_candidate(&self) -> Option<&ScanCandidate> {
+        let idx = self.smart_focused?;
+        self.smart_report.as_ref()?.candidates.get(idx)
+    }
+
+    fn sync_smart_focus(&mut self) {
+        let visible = self.filtered_smart_candidate_indices();
+        if let Some(focused) = self.smart_focused
+            && visible.contains(&focused)
+        {
+            return;
+        }
+        self.smart_focused = visible.first().copied();
+    }
+
+    // =========================================================================
+    // Apps & Orphans helpers
+    // =========================================================================
+
+    /// Indices into `installed_apps` matching `app_search` (case-insensitive substring).
+    pub fn filtered_app_indices(&self) -> Vec<usize> {
+        let needle = self.app_search.trim().to_ascii_lowercase();
+        self.installed_apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| {
+                needle.is_empty()
+                    || app.display_name.to_ascii_lowercase().contains(&needle)
+                    || app.name.to_ascii_lowercase().contains(&needle)
+                    || app.bundle_id.to_ascii_lowercase().contains(&needle)
+                    || app
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Return the currently selected [`InstalledApp`], if any.
+    pub fn selected_app_ref(&self) -> Option<&InstalledApp> {
+        self.selected_app.and_then(|i| self.installed_apps.get(i))
+    }
+
+    /// Toggle an orphan leftover entry if `gate_deletable == true`.
+    pub fn toggle_orphan(&mut self, idx: usize) {
+        let deletable = self.orphans.get(idx).is_some_and(|o| o.gate_deletable);
+        if !deletable {
+            return;
+        }
+        if !self.orphan_selected.remove(&idx) {
+            self.orphan_selected.insert(idx);
+        }
+    }
+
+    /// Select all gate-deletable orphaned leftovers.
+    pub fn select_all_deletable_orphans(&mut self) -> usize {
+        for (idx, o) in self.orphans.iter().enumerate() {
+            if o.gate_deletable {
+                self.orphan_selected.insert(idx);
+            }
+        }
+        self.orphan_selected.len()
+    }
+
+    /// Clear orphan leftover selections.
+    pub fn clear_orphan_selection(&mut self) {
+        self.orphan_selected.clear();
+    }
+
+    /// Return sorted valid selected orphan indices.
+    pub fn selected_orphan_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .orphan_selected
+            .iter()
+            .copied()
+            .filter(|&i| self.orphans.get(i).is_some_and(|o| o.gate_deletable))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Total physical APFS bytes of selected orphaned leftovers.
+    pub fn selected_orphan_alloc_bytes(&self) -> u64 {
+        self.selected_orphan_indices()
+            .into_iter()
+            .filter_map(|i| self.orphans.get(i))
+            .fold(0u64, |acc, o| acc.saturating_add(o.alloc_bytes))
+    }
+
+    // =========================================================================
+    // Space Lens helpers
+    // =========================================================================
+
+    /// Immediate children of `current_dir_id` sorted descending by physical `alloc_bytes`.
+    pub fn current_space_children(&self) -> Vec<&DirNode> {
+        self.disk_tree
+            .as_ref()
+            .map(|t| t.children_sorted(self.current_dir_id))
+            .unwrap_or_default()
+    }
+
+    /// Breadcrumb trail `(node_id, label)` from Space Lens root (`0`) down to `current_dir_id`.
+    pub fn space_breadcrumbs(&self) -> Vec<(u32, String)> {
+        let Some(tree) = &self.disk_tree else {
+            return Vec::new();
+        };
+        let mut crumbs = Vec::new();
+        let mut cur = self.current_dir_id;
+        while let Some(node) = tree.node(cur) {
+            crumbs.push((node.id, node.name.clone()));
+            match node.parent {
+                Some(pid) => cur = pid,
+                None => break,
+            }
+        }
+        crumbs.reverse();
+        crumbs
+    }
+
+    /// Navigate Space Lens to `node_id` if present in `disk_tree`.
+    pub fn navigate_space_to(&mut self, node_id: u32) {
+        if self.disk_tree.as_ref().and_then(|t| t.node(node_id)).is_some() {
+            self.current_dir_id = node_id;
+            self.space_selected_node = self
+                .disk_tree
+                .as_ref()
+                .and_then(|t| t.children_sorted(node_id).first().map(|n| n.id));
+        }
+    }
+
+    /// Navigate Space Lens up to the parent directory. Returns `true` if moved.
+    pub fn navigate_space_up(&mut self) -> bool {
+        let Some(parent_id) = self
+            .disk_tree
+            .as_ref()
+            .and_then(|t| t.node(self.current_dir_id))
+            .and_then(|n| n.parent)
+        else {
+            return false;
+        };
+        let previous = self.current_dir_id;
+        self.current_dir_id = parent_id;
+        self.space_selected_node = Some(previous);
+        true
+    }
+
+    // =========================================================================
+    // Large & Old Files helpers
+    // =========================================================================
+
+    /// Toggle selection of a large-file candidate index.
+    pub fn toggle_large_file(&mut self, idx: usize) {
+        if idx >= self.large_files.len() {
+            return;
+        }
+        if !self.large_selected.remove(&idx) {
+            self.large_selected.insert(idx);
+        }
+    }
+
+    /// Clear large-file selections.
+    pub fn clear_large_selection(&mut self) {
+        self.large_selected.clear();
+    }
+
+    /// Return sorted valid selected large-file indices.
+    pub fn selected_large_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .large_selected
+            .iter()
+            .copied()
+            .filter(|&i| i < self.large_files.len())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Total physical APFS bytes of selected large files.
+    pub fn selected_large_alloc_bytes(&self) -> u64 {
+        self.selected_large_indices()
+            .into_iter()
+            .filter_map(|i| self.large_files.get(i))
+            .fold(0u64, |acc, f| acc.saturating_add(f.alloc_bytes))
+    }
+
+    // =========================================================================
+    // Duplicates helpers (strict >= 1 kept copy invariant)
+    // =========================================================================
+
+    /// Toggle duplicate copy `(group_idx, file_idx)` while strictly enforcing that at least
+    /// **1 copy remains unselected (kept)** in every duplicate group.
+    ///
+    /// Returns `Ok(true)` if newly selected, `Ok(false)` if deselected, or `Err(&'static str)`
+    /// if selecting this copy would leave zero copies in the group.
+    pub fn toggle_duplicate(
+        &mut self,
+        group_idx: usize,
+        file_idx: usize,
+    ) -> Result<bool, &'static str> {
+        let Some(report) = &self.dupes_report else {
+            return Err("No duplicate scan report loaded.");
+        };
+        let Some(group) = report.groups.get(group_idx) else {
+            return Err("Duplicate group index out of bounds.");
+        };
+        if file_idx >= group.files.len() {
+            return Err("Duplicate file index out of bounds.");
+        }
+
+        let key = (group_idx, file_idx);
+        if self.dupes_selected.remove(&key) {
+            return Ok(false);
+        }
+
+        let selected_in_group = (0..group.files.len())
+            .filter(|&i| self.dupes_selected.contains(&(group_idx, i)))
+            .count();
+
+        if selected_in_group + 1 >= group.files.len() {
+            return Err("At least 1 copy must be kept in every duplicate group.");
+        }
+
+        self.dupes_selected.insert(key);
+        Ok(true)
+    }
+
+    /// Automatically select all extra copies in every duplicate group while keeping the
+    /// **newest** copy (highest `mtime_secs`, tie-broken deterministically by path) unselected.
+    ///
+    /// Returns the total number of duplicate copies selected.
+    pub fn select_duplicate_extras_keep_newest(&mut self) -> usize {
+        self.dupes_selected.clear();
+        let Some(report) = &self.dupes_report else {
+            return 0;
+        };
+
+        for (g_idx, group) in report.groups.iter().enumerate() {
+            if group.files.len() < 2 {
+                continue;
+            }
+            // Pick the newest file (maximum mtime_secs; tie-break lexicographically smallest path).
+            let keep_idx = group
+                .files
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.mtime_secs
+                        .cmp(&b.mtime_secs)
+                        .then_with(|| b.path.cmp(&a.path))
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+
+            for f_idx in 0..group.files.len() {
+                if f_idx != keep_idx {
+                    self.dupes_selected.insert((g_idx, f_idx));
+                }
+            }
+        }
+        self.dupes_selected.len()
+    }
+
+    /// Clear all duplicate selections.
+    pub fn clear_dupes_selection(&mut self) {
+        self.dupes_selected.clear();
+    }
+
+    /// Return sorted valid selected `(group_idx, file_idx)` pairs.
+    pub fn selected_dupes_pairs(&self) -> Vec<(usize, usize)> {
+        let Some(report) = &self.dupes_report else {
+            return Vec::new();
+        };
+        let mut out: Vec<(usize, usize)> = self
+            .dupes_selected
+            .iter()
+            .copied()
+            .filter(|&(g, f)| report.groups.get(g).is_some_and(|grp| f < grp.files.len()))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// APFS clone-aware estimated reclaimable bytes for the currently selected duplicate copies.
+    ///
+    /// If a selected copy shares an APFS `clone_id` with a kept copy (or with another already-counted
+    /// selected copy), removing it does not free those shared physical blocks.
+    pub fn selected_dupes_alloc_bytes(&self) -> u64 {
+        let Some(report) = &self.dupes_report else {
+            return 0;
+        };
+        let mut by_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (g, f) in self.selected_dupes_pairs() {
+            by_group.entry(g).or_default().push(f);
+        }
+
+        let mut total = 0u64;
+        for (g_idx, sel_files) in by_group {
+            let Some(group) = report.groups.get(g_idx) else {
+                continue;
+            };
+            let mut kept_clones: FxHashSet<(i32, u64)> = FxHashSet::default();
+            for (f_idx, f) in group.files.iter().enumerate() {
+                if !self.dupes_selected.contains(&(g_idx, f_idx)) && is_shared_clone(f) {
+                    kept_clones.insert((f.real_dev, f.clone_id));
+                }
+            }
+            let mut counted_selected_clones: FxHashSet<(i32, u64)> = FxHashSet::default();
+            for f_idx in sel_files {
+                let Some(f) = group.files.get(f_idx) else {
+                    continue;
+                };
+                if is_shared_clone(f) {
+                    let key = (f.real_dev, f.clone_id);
+                    if kept_clones.contains(&key) || !counted_selected_clones.insert(key) {
+                        continue;
+                    }
+                }
+                total = total.saturating_add(f.alloc_bytes);
+            }
+        }
+        total
+    }
+
+    // =========================================================================
+    // Confirmation modal staging (explicit Cancel default)
+    // =========================================================================
+
+    /// Dismiss any staged confirmation modal without performing mutations.
+    pub fn cancel_confirmation(&mut self) {
+        if self.confirm_modal.take().is_some() {
+            self.status_message = "Action cancelled.".to_string();
+        }
+    }
+
+    /// Consume the staged confirmation after explicit user approval.
+    pub fn take_confirmed_action(&mut self) -> Option<PendingConfirmation> {
+        self.confirm_modal.take()
+    }
+
+    /// Stage a confirmation modal for selected Smart Cleanup candidates.
+    ///
+    /// In `Trash` mode, `permanent_only` candidates (such as `~/.Trash` or `/private/tmp`) are
+    /// honestly excluded rather than silently escalated to permanent deletion.
+    pub fn stage_smart_cleanup_confirmation(&mut self) -> Result<&PendingConfirmation, &'static str> {
+        let Some(report) = &self.smart_report else {
+            return Err("Run a Smart Cleanup scan first.");
+        };
+        let selected = self.selected_smart_indices();
+        if selected.is_empty() {
+            return Err("Select one or more items first.");
+        }
+
+        let mut eligible = Vec::with_capacity(selected.len());
+        let mut skipped_perm_only = 0usize;
+        for idx in selected {
+            let Some(cand) = report.candidates.get(idx) else {
+                continue;
+            };
+            if self.delete_mode == ExecutionMode::Trash && cand.permanent_only {
+                skipped_perm_only += 1;
+                continue;
+            }
+            eligible.push(idx);
+        }
+
+        if eligible.is_empty() {
+            return Err(
+                "Selected item(s) require Permanent Delete (cannot be moved to Trash). Switch mode to Permanent if intended.",
+            );
+        }
+
+        let total_alloc_bytes = eligible
+            .iter()
+            .filter_map(|&idx| report.candidates.get(idx))
+            .fold(0u64, |acc, c| acc.saturating_add(c.alloc_bytes));
+        let preview_paths: Vec<PathBuf> = eligible
+            .iter()
+            .take(MAX_CONFIRM_PREVIEW_PATHS)
+            .filter_map(|&idx| report.candidates.get(idx).map(|c| c.path.clone()))
+            .collect();
+
+        let verb = match self.delete_mode {
+            ExecutionMode::DryRun => "Simulate cleaning",
+            ExecutionMode::Trash => "Move to Trash",
+            ExecutionMode::Permanent => "Permanently delete",
+        };
+        let mut summary = format!(
+            "{verb} {} item(s) totaling {} (APFS allocated).",
+            eligible.len(),
+            format_bytes(total_alloc_bytes)
+        );
+        if skipped_perm_only > 0 {
+            summary.push_str(&format!(
+                " Skipping {skipped_perm_only} permanent-only item(s) in Trash mode."
+            ));
+        }
+
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!("Confirm Smart Cleanup ({})", mode_display(self.delete_mode)),
+            summary,
+            mode: self.delete_mode,
+            item_count: eligible.len(),
+            total_alloc_bytes,
+            preview_paths,
+            has_snapshots: self.has_local_snapshots(),
+            action: GuiAction::CleanSmart(eligible),
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Stage a confirmation modal to uninstall or reset the currently selected application.
+    pub fn stage_uninstall_app_confirmation(
+        &mut self,
+        reset_only: bool,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let Some(app_index) = self.selected_app else {
+            return Err("Select an installed application first.");
+        };
+        let Some(app) = self.installed_apps.get(app_index) else {
+            return Err("Selected application is no longer valid.");
+        };
+        if app.is_system_or_restricted {
+            return Err("System or SIP-restricted applications cannot be uninstalled or reset.");
+        }
+        if app.is_running {
+            return Err("Quit the running application before uninstalling or resetting.");
+        }
+        let Some(footprint) = &self.active_footprint else {
+            return Err("Wait for the application footprint to finish loading.");
+        };
+        if footprint.app.path != app.path {
+            return Err("Application footprint is out of date; reload before continuing.");
+        }
+
+        let uid = current_uid();
+        let deletable: Vec<_> = footprint
+            .items
+            .iter()
+            .filter(|i| {
+                i.tier != SafetyTier::Manual
+                    && i.tier != SafetyTier::Blocked
+                    && !(reset_only && i.kind == FootprintKind::AppBundle)
+                    && (!i.requires_root || uid == 0)
+            })
+            .collect();
+        if deletable.is_empty() {
+            return Err("No deletable footprint items were found for this application.");
+        }
+
+        let total_alloc_bytes = deletable
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.alloc_bytes));
+        let preview_paths: Vec<PathBuf> = deletable
+            .iter()
+            .take(MAX_CONFIRM_PREVIEW_PATHS)
+            .map(|i| i.path.clone())
+            .collect();
+        let verb = if reset_only { "Reset" } else { "Uninstall" };
+        let mut summary = format!(
+            "{verb} {} ({} deletable footprint item(s), {}).",
+            app.display_name,
+            deletable.len(),
+            format_bytes(total_alloc_bytes)
+        );
+        if !footprint.shared_group_containers_kept.is_empty() {
+            summary.push_str(&format!(
+                " Keeping {} shared Team-ID Group Container(s).",
+                footprint.shared_group_containers_kept.len()
+            ));
+        }
+
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!("{verb} {} ({})", app.display_name, mode_display(self.delete_mode)),
+            summary,
+            mode: self.delete_mode,
+            item_count: deletable.len(),
+            total_alloc_bytes,
+            preview_paths,
+            has_snapshots: self.has_local_snapshots(),
+            action: GuiAction::UninstallApp {
+                app_index,
+                reset_only,
+            },
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Stage a confirmation modal for selected orphaned leftovers.
+    pub fn stage_clean_orphans_confirmation(
+        &mut self,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let selected = self.selected_orphan_indices();
+        if selected.is_empty() {
+            return Err("Select one or more orphaned leftovers first.");
+        }
+        let total_alloc_bytes = self.selected_orphan_alloc_bytes();
+        let preview_paths: Vec<PathBuf> = selected
+            .iter()
+            .take(MAX_CONFIRM_PREVIEW_PATHS)
+            .filter_map(|&idx| self.orphans.get(idx).map(|o| o.path.clone()))
+            .collect();
+        let summary = format!(
+            "Remove {} orphaned leftover item(s) [RISKY] totaling {}.",
+            selected.len(),
+            format_bytes(total_alloc_bytes)
+        );
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!(
+                "Clean Orphaned Leftovers ({})",
+                mode_display(self.delete_mode)
+            ),
+            summary,
+            mode: self.delete_mode,
+            item_count: selected.len(),
+            total_alloc_bytes,
+            preview_paths,
+            has_snapshots: self.has_local_snapshots(),
+            action: GuiAction::CleanOrphans(selected),
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Stage a confirmation modal to trash/delete a non-root directory node in Space Lens.
+    pub fn stage_trash_space_lens_dir_confirmation(
+        &mut self,
+        node_id: u32,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        if node_id == 0 {
+            return Err("Refusing to remove the Space Lens root directory itself.");
+        }
+        let Some(tree) = &self.disk_tree else {
+            return Err("Run Space Lens analysis first.");
+        };
+        let Some(node) = tree.node(node_id) else {
+            return Err("Selected directory node no longer exists in the disk tree.");
+        };
+        let full_path = tree.full_path(node_id);
+        let alloc_bytes = node.alloc_bytes;
+        let summary = format!(
+            "Remove directory {} ({}, {} files) via SafetyGate.",
+            display_path(&full_path, Some(&self.home)),
+            format_bytes(alloc_bytes),
+            node.file_count
+        );
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!("Space Lens Remove ({})", mode_display(self.delete_mode)),
+            summary,
+            mode: self.delete_mode,
+            item_count: 1,
+            total_alloc_bytes: alloc_bytes,
+            preview_paths: vec![full_path],
+            has_snapshots: self.has_local_snapshots(),
+            action: GuiAction::TrashSpaceLensDir(node_id),
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Stage a confirmation modal for selected large/old files.
+    pub fn stage_trash_large_files_confirmation(
+        &mut self,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let selected = self.selected_large_indices();
+        if selected.is_empty() {
+            return Err("Select one or more large files first.");
+        }
+        let total_alloc_bytes = self.selected_large_alloc_bytes();
+        let preview_paths: Vec<PathBuf> = selected
+            .iter()
+            .take(MAX_CONFIRM_PREVIEW_PATHS)
+            .filter_map(|&idx| self.large_files.get(idx).map(|f| f.path.clone()))
+            .collect();
+        let summary = format!(
+            "Remove {} selected file(s) totaling {} via SafetyGate.",
+            selected.len(),
+            format_bytes(total_alloc_bytes)
+        );
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!("Remove Large Files ({})", mode_display(self.delete_mode)),
+            summary,
+            mode: self.delete_mode,
+            item_count: selected.len(),
+            total_alloc_bytes,
+            preview_paths,
+            has_snapshots: self.has_local_snapshots(),
+            action: GuiAction::TrashLargeFiles(selected),
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Stage a confirmation modal for selected duplicate copies while re-verifying the
+    /// `>= 1` copy kept per group invariant.
+    pub fn stage_trash_duplicates_confirmation(
+        &mut self,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let Some(report) = &self.dupes_report else {
+            return Err("Run a duplicate scan first.");
+        };
+        let pairs = self.selected_dupes_pairs();
+        if pairs.is_empty() {
+            return Err("Select duplicate copies first (at least 1 copy is always kept per group).");
+        }
+
+        // Defense-in-depth: re-verify >= 1 kept copy in every touched group.
+        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(g, _) in &pairs {
+            *counts.entry(g).or_default() += 1;
+        }
+        for (g, sel_count) in counts {
+            let Some(group) = report.groups.get(g) else {
+                return Err("Duplicate group index out of bounds.");
+            };
+            if sel_count >= group.files.len() {
+                return Err("Blocked: at least 1 copy must be kept in every duplicate group.");
+            }
+        }
+
+        let total_alloc_bytes = self.selected_dupes_alloc_bytes();
+        let preview_paths: Vec<PathBuf> = pairs
+            .iter()
+            .take(MAX_CONFIRM_PREVIEW_PATHS)
+            .filter_map(|&(g, f)| report.groups.get(g)?.files.get(f).map(|d| d.path.clone()))
+            .collect();
+        let summary = format!(
+            "Remove {} duplicate copy/copies (~{} reclaimable; at least 1 copy kept per group).",
+            pairs.len(),
+            format_bytes(total_alloc_bytes)
+        );
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!("Remove Duplicates ({})", mode_display(self.delete_mode)),
+            summary,
+            mode: self.delete_mode,
+            item_count: pairs.len(),
+            total_alloc_bytes,
+            preview_paths,
+            has_snapshots: self.has_local_snapshots(),
+            action: GuiAction::TrashDuplicates(pairs),
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Stage a confirmation modal to restore a trashed transaction via `RENAME_EXCL`.
+    pub fn stage_restore_transaction_confirmation(
+        &mut self,
+        tx_id: String,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let Some(summary_rec) = self.transactions.iter().find(|t| t.tx_id == tx_id) else {
+            return Err("Selected transaction was not found.");
+        };
+        if summary_rec.restorable_count == 0 {
+            return Err("No items in this transaction are currently present in Trash.");
+        }
+        let preview_paths: Vec<PathBuf> = if self.selected_tx.as_deref() == Some(tx_id.as_str()) {
+            self.selected_tx_records
+                .iter()
+                .filter(|r| r.outcome == "trashed")
+                .take(MAX_CONFIRM_PREVIEW_PATHS)
+                .map(|r| r.original_path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let item_count = summary_rec.restorable_count as usize;
+        let summary = format!(
+            "Restore {item_count} trashed item(s) from {tx_id} back to their original paths using RENAME_EXCL (refuses to overwrite existing files)."
+        );
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!("Restore Transaction {tx_id}"),
+            summary,
+            mode: ExecutionMode::Trash,
+            item_count,
+            total_alloc_bytes: summary_rec.reclaimed_alloc_bytes,
+            preview_paths,
+            has_snapshots: false,
+            action: GuiAction::RestoreTransaction(tx_id),
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Stage a confirmation modal for an opt-in macOS maintenance action.
+    pub fn stage_maintenance_confirmation(
+        &mut self,
+        action: MaintenanceAction,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let mut summary = format!("{} Command: `{}`", action.description(), action.preview_command());
+        if action.requires_root() && current_uid() != 0 {
+            summary.push_str(
+                " Note: this command may require administrator privileges if macOS denies non-root execution.",
+            );
+        }
+        self.confirm_modal = Some(PendingConfirmation {
+            title: "Run macOS Maintenance Action".to_string(),
+            summary,
+            mode: ExecutionMode::Trash,
+            item_count: 1,
+            total_alloc_bytes: 0,
+            preview_paths: Vec::new(),
+            has_snapshots: self.has_local_snapshots(),
+            action: GuiAction::RunMaintenance(action),
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    // =========================================================================
+    // WorkerMessage reducer
+    // =========================================================================
+
+    /// Apply a completed or streaming [`WorkerMessage`] to `GuiState`.
+    ///
+    /// Returns an optional [`RefreshHint`] telling the GPUI shell to schedule a follow-up refresh
+    /// (for example reloading Smart Cleanup or Transactions after a mutation completes).
+    pub fn apply_worker_message(&mut self, msg: WorkerMessage) -> Option<RefreshHint> {
+        match msg {
+            WorkerMessage::Progress(progress) => {
+                self.last_progress = Some(progress);
+                None
+            }
+            WorkerMessage::SmartScanDone(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(report) => {
+                        let cands = report.candidates.len();
+                        let bytes = report.total_reclaimable_alloc_bytes;
+                        let elapsed = report.elapsed_ms;
+                        let running = report.skipped_running.len();
+                        let perms = report.skipped_permission_denied.len();
+                        self.smart_selected.clear();
+                        self.smart_report = Some(report);
+                        self.sync_smart_focus();
+                        self.status_message = format!(
+                            "Smart Scan found {cands} candidate(s) ({}) in {elapsed} ms (skipped: {running} running, {perms} permission).",
+                            format_bytes(bytes)
+                        );
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Smart Scan failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::AppsLoaded(res) => {
+                self.finish_busy();
+                match res {
+                    Ok((apps, orphans)) => {
+                        let app_count = apps.len();
+                        let orphan_count = orphans.len();
+                        self.installed_apps = apps;
+                        self.orphans = orphans;
+                        self.selected_app = None;
+                        self.active_footprint = None;
+                        self.footprint_loading = false;
+                        self.orphan_selected.clear();
+                        self.status_message = format!(
+                            "Indexed {app_count} installed app(s) and {orphan_count} orphaned leftover(s)."
+                        );
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Failed to load apps & orphans: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::FootprintLoaded {
+                app_path,
+                reset_only: _,
+                result,
+            } => {
+                self.footprint_loading = false;
+                if !self.busy_label.is_empty() && self.busy_label.starts_with("Loading footprint") {
+                    self.finish_busy();
+                }
+                let still_selected = self
+                    .selected_app_ref()
+                    .is_some_and(|a| a.path == app_path);
+                match result {
+                    Ok(footprint) => {
+                        if still_selected {
+                            let count = footprint.items.len();
+                            let bytes = footprint.deletable_alloc_bytes;
+                            let name = footprint.app.display_name.clone();
+                            self.active_footprint = Some(footprint);
+                            self.status_message = format!(
+                                "Loaded footprint for {name}: {count} item(s), {} deletable.",
+                                format_bytes(bytes)
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if still_selected {
+                            self.active_footprint = None;
+                            self.set_error(format!("Footprint scan failed: {err}"));
+                        }
+                    }
+                }
+                None
+            }
+            WorkerMessage::DiskAnalyzed(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(tree) => {
+                        let total = tree.root().alloc_bytes;
+                        let dirs = tree.nodes.len();
+                        let elapsed = tree.elapsed_ms;
+                        let first_child = tree.children_sorted(0).first().map(|n| n.id);
+                        self.space_root = tree.root_path.clone();
+                        self.disk_tree = Some(tree);
+                        self.current_dir_id = 0;
+                        self.space_selected_node = first_child;
+                        self.status_message = format!(
+                            "Analyzed {} across {dirs} directories in {elapsed} ms.",
+                            format_bytes(total)
+                        );
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Space Lens failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::LargeFilesDone(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(files) => {
+                        let count = files.len();
+                        let total: u64 = files
+                            .iter()
+                            .fold(0u64, |acc, f| acc.saturating_add(f.alloc_bytes));
+                        self.large_files = files;
+                        self.large_selected.clear();
+                        self.status_message = format!(
+                            "Found {count} large file(s) totaling {}.",
+                            format_bytes(total)
+                        );
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Large file scan failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::DupesDone(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(report) => {
+                        let groups = report.groups.len();
+                        let extra = report.total_duplicate_files;
+                        let reclaim = report.total_reclaimable_bytes;
+                        let elapsed = report.elapsed_ms;
+                        self.dupes_selected.clear();
+                        self.dupes_report = Some(report);
+                        self.status_message = format!(
+                            "Found {groups} duplicate group(s) ({extra} extra copy/copies, {} reclaimable) in {elapsed} ms.",
+                            format_bytes(reclaim)
+                        );
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Duplicate scan failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::ExecutionDone {
+                action_label,
+                refresh_section,
+                skipped_permanent_only,
+                skipped_blocked,
+                result,
+            } => {
+                self.finish_busy();
+                match result {
+                    Ok(report) => {
+                        let mut parts = vec![format!(
+                            "{action_label} ({}) completed: {} reclaimed across {} item(s), {} error(s) [tx {}].",
+                            report.mode.as_str(),
+                            format_bytes(report.reclaimed_alloc_bytes),
+                            report.results.len(),
+                            report.errors,
+                            report.tx_id
+                        )];
+                        if skipped_permanent_only > 0 {
+                            parts.push(format!(
+                                "Skipped {skipped_permanent_only} permanent-only item(s) in Trash mode."
+                            ));
+                        }
+                        if skipped_blocked > 0 {
+                            parts.push(format!(
+                                "{skipped_blocked} item(s) blocked by SafetyGate."
+                            ));
+                        }
+                        let is_dry_run = report.mode == ExecutionMode::DryRun;
+                        self.status_message = parts.join(" ");
+                        self.last_execution_report = Some(report);
+
+                        if !is_dry_run {
+                            match refresh_section {
+                                NavSection::SmartCleanup => {
+                                    self.smart_selected.clear();
+                                    return Some(RefreshHint::SmartCleanup);
+                                }
+                                NavSection::AppsOrphans => {
+                                    self.orphan_selected.clear();
+                                    self.active_footprint = None;
+                                    return Some(RefreshHint::AppsAndOrphans);
+                                }
+                                NavSection::SpaceLens => {
+                                    return Some(RefreshHint::SpaceLens);
+                                }
+                                NavSection::LargeFiles => {
+                                    self.large_selected.clear();
+                                    return Some(RefreshHint::LargeFiles);
+                                }
+                                NavSection::Duplicates => {
+                                    self.dupes_selected.clear();
+                                    return Some(RefreshHint::Duplicates);
+                                }
+                                NavSection::RestoreDoctor => {
+                                    return Some(RefreshHint::Transactions);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error(format!("{action_label} failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::TransactionsLoaded(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(list) => {
+                        let count = list.len();
+                        self.transactions = list;
+                        if let Some(sel) = &self.selected_tx
+                            && !self.transactions.iter().any(|t| &t.tx_id == sel)
+                        {
+                            self.selected_tx = None;
+                            self.selected_tx_records.clear();
+                        }
+                        self.status_message =
+                            format!("Loaded {count} audit transaction(s).");
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Failed to load transactions: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::TxRecordsLoaded { tx_id, result } => {
+                self.finish_busy();
+                match result {
+                    Ok(records) => {
+                        let count = records.len();
+                        self.selected_tx = Some(tx_id.clone());
+                        self.selected_tx_records = records;
+                        self.status_message =
+                            format!("Loaded {count} audit record(s) for {tx_id}.");
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Failed to read {tx_id}: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::RestoreDone(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(report) => {
+                        let dry = report.dry_run;
+                        let prefix = if dry { "Dry-run restore" } else { "Restore" };
+                        self.status_message = format!(
+                            "{prefix} {} finished: {} restored, {} skipped, {} failed.",
+                            report.tx_id, report.restored, report.skipped, report.failed
+                        );
+                        self.last_restore_report = Some(report);
+                        if !dry {
+                            return Some(RefreshHint::Transactions);
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Restore failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::DoctorDone(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(report) => {
+                        let snaps = report.local_snapshots.len();
+                        let fda = if report.fda_granted { "granted" } else { "not granted" };
+                        self.status_message = format!(
+                            "Doctor complete: macOS {} ({}), FDA {fda}, {snaps} local snapshot(s).",
+                            report.macos_version, report.arch
+                        );
+                        self.doctor_report = Some(report);
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Doctor diagnostics failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::MaintenanceDone(res) => {
+                self.finish_busy();
+                match res {
+                    Ok(result) => {
+                        let applied = result.applied;
+                        if result.success {
+                            self.status_message = if applied {
+                                format!("Maintenance succeeded: `{}`.", result.command)
+                            } else {
+                                format!("Maintenance preview: `{}`.", result.command)
+                            };
+                        } else {
+                            self.set_error(format!(
+                                "Maintenance command failed (`{}`): {}",
+                                result.command, result.stderr
+                            ));
+                        }
+                        self.last_maintenance_result = Some(result);
+                        if applied {
+                            return Some(RefreshHint::Doctor);
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Maintenance failed: {err}"));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn finish_busy(&mut self) {
+        self.busy = false;
+        self.busy_label.clear();
+        self.last_progress = None;
+    }
+
+    fn set_error(&mut self, msg: String) {
+        self.status_message = msg.clone();
+        self.error_banner = Some(msg);
+    }
+}
+
+fn is_shared_clone(file: &DuplicateFile) -> bool {
+    (file.ext_flags & EF_MAY_SHARE_BLOCKS) != 0 && file.clone_id != 0
+}
+
+const fn mode_display(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::DryRun => "Dry Run",
+        ExecutionMode::Trash => "Move to Trash",
+        ExecutionMode::Permanent => "Permanent Delete",
+    }
+}
+
+// =============================================================================
+// Display formatters
+// =============================================================================
+
+/// Format bytes using compact binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b < TIB {
+        format!("{:.2} GiB", b / GIB)
+    } else {
+        format!("{:.2} TiB", b / TIB)
+    }
+}
+
+/// Format an age in seconds as a concise human-readable duration (`45s`, `12m`, `3h`, `14d`).
+pub fn format_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+/// Format a UNIX timestamp (seconds) as relative age (`12d ago`) or `unknown`.
+pub fn format_unix_age(ts_secs: i64) -> String {
+    if ts_secs <= 0 {
+        return "unknown".to_string();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now <= ts_secs {
+        "just now".to_string()
+    } else {
+        format!("{} ago", format_age((now - ts_secs) as u64))
+    }
+}
+
+/// Format a UNIX timestamp (seconds) as a UTC calendar string (`YYYY-MM-DD HH:MM:SS UTC`).
+///
+/// Uses Howard Hinnant's exact civil-from-days integer algorithm (zero external date crates).
+pub fn format_timestamp(ts_unix_secs: u64) -> String {
+    if ts_unix_secs == 0 {
+        return "unknown".to_string();
+    }
+    let days = (ts_unix_secs / 86_400) as i64;
+    let secs_of_day = ts_unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Shorten `$HOME/...` prefixes to `~/...` for display readability.
+pub fn display_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(h) = home
+        && let Ok(rel) = path.strip_prefix(h)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
+/// Compact badge label for a [`SafetyTier`].
+pub const fn tier_badge(tier: SafetyTier) -> &'static str {
+    match tier {
+        SafetyTier::Safe => "SAFE",
+        SafetyTier::Moderate => "MOD",
+        SafetyTier::Risky => "RISKY",
+        SafetyTier::Manual => "INFO",
+        SafetyTier::Blocked => "BLOCK",
+    }
+}
+
+/// Human-readable label for a [`FootprintKind`].
+pub const fn footprint_kind_label(kind: FootprintKind) -> &'static str {
+    match kind {
+        FootprintKind::AppBundle => "App Bundle",
+        FootprintKind::ApplicationSupport => "Application Support",
+        FootprintKind::Caches => "Caches",
+        FootprintKind::Preferences => "Preferences",
+        FootprintKind::PreferencesByHost => "Preferences/ByHost",
+        FootprintKind::SavedApplicationState => "Saved State",
+        FootprintKind::Containers => "Containers",
+        FootprintKind::GroupContainers => "Group Containers",
+        FootprintKind::ApplicationScripts => "Application Scripts",
+        FootprintKind::HttpStorages => "HTTPStorages",
+        FootprintKind::WebKit => "WebKit",
+        FootprintKind::Cookies => "Cookies",
+        FootprintKind::Logs => "Logs",
+        FootprintKind::LaunchAgents => "LaunchAgents",
+        FootprintKind::LaunchDaemons => "LaunchDaemons",
+        FootprintKind::PrivilegedHelperTools => "PrivilegedHelperTools",
+        FootprintKind::Receipts => "Receipts",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocu_core::dupes::DuplicateGroup;
+    use ocu_safety::{AllowlistScope, DeleteScope, FileKind, RelativeNoDotDot, ScanEntry};
+
+    fn dummy_scan_entry(rel: &str, ino: u64, alloc_bytes: u64) -> ScanEntry {
+        ScanEntry {
+            rel_path: RelativeNoDotDot::new(rel).unwrap(),
+            st_dev: 1,
+            real_dev: 1,
+            ino,
+            gen_count: 1,
+            kind: FileKind::Regular,
+            flags: 0,
+            ext_flags: 0,
+            nlink: 1,
+            owner_uid: 501,
+            size_bytes: alloc_bytes,
+            alloc_bytes,
+            mtime_secs: 0,
+            owner_bundle: None,
+            owner_app_name: None,
+        }
+    }
+
+    fn dummy_candidate(
+        rule_id: &str,
+        category: RuleCategory,
+        tier: SafetyTier,
+        alloc_bytes: u64,
+        permanent_only: bool,
+    ) -> ScanCandidate {
+        let name = format!("{rule_id}.cache");
+        ScanCandidate {
+            rule_id: rule_id.to_string(),
+            rule_name: rule_id.to_string(),
+            category,
+            tier,
+            path: PathBuf::from("/Users/test/Library/Caches").join(&name),
+            anchor_root: PathBuf::from("/Users/test/Library/Caches"),
+            rel_path: RelativeNoDotDot::single(&name).unwrap(),
+            allowlist_scope: AllowlistScope::CacheOrLog,
+            delete_scope: DeleteScope::AutomatedJunk,
+            alloc_bytes,
+            logical_bytes: alloc_bytes,
+            file_count: 1,
+            running_app_warning: None,
+            fda_required: false,
+            manual_hint: None,
+            chmod_readonly: false,
+            permanent_only,
+            age_secs: None,
+            is_broken_plist_or_dangling: false,
+            scan_entry: dummy_scan_entry(&name, 100, alloc_bytes),
+        }
+    }
+
+    fn dummy_dup_file(name: &str, ino: u64, mtime_secs: i64, alloc_bytes: u64) -> DuplicateFile {
+        DuplicateFile {
+            path: PathBuf::from("/Users/test/Downloads").join(name),
+            rel_path: RelativeNoDotDot::single(name).unwrap(),
+            alloc_bytes,
+            logical_bytes: alloc_bytes,
+            mtime_secs,
+            real_dev: 1,
+            ino,
+            nlink: 1,
+            clone_id: 0,
+            ext_flags: 0,
+            scan_entry: dummy_scan_entry(name, ino, alloc_bytes),
+        }
+    }
+
+    #[test]
+    fn test_default_state_is_trash_and_safe_tier() {
+        let state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        assert_eq!(state.delete_mode, ExecutionMode::Trash);
+        assert_eq!(state.smart_max_tier, SafetyTier::Safe);
+        assert_eq!(state.active_section, NavSection::SmartCleanup);
+        assert!(state.confirm_modal.is_none());
+        assert!(state.smart_selected.is_empty());
+        assert!(state.dupes_selected.is_empty());
+    }
+
+    #[test]
+    fn test_smart_category_and_tier_filtering_prunes_higher_tier_selections() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.smart_report = Some(ScanReport {
+            candidates: vec![
+                dummy_candidate("user-caches", RuleCategory::SystemUserJunk, SafetyTier::Safe, 4096, false),
+                dummy_candidate("xcode-dev-support", RuleCategory::Developer, SafetyTier::Moderate, 8192, false),
+                dummy_candidate("xcode-archives", RuleCategory::Developer, SafetyTier::Risky, 16384, false),
+                dummy_candidate("chrome-cache", RuleCategory::Browsers, SafetyTier::Safe, 2048, false),
+            ],
+            ..Default::default()
+        });
+
+        // Default max_tier = Safe -> only indices 0 and 3 visible.
+        assert_eq!(state.filtered_smart_candidate_indices(), vec![0, 3]);
+        assert_eq!(state.visible_smart_alloc_bytes(), 4096 + 2048);
+
+        // Raise tier to Risky & filter Developer -> indices 1 and 2.
+        state.set_smart_max_tier(SafetyTier::Risky);
+        state.set_smart_category(SmartCategoryFilter::Developer);
+        assert_eq!(state.filtered_smart_candidate_indices(), vec![1, 2]);
+
+        // Select Moderate (1) and Risky (2), plus Safe (0) via All.
+        state.set_smart_category(SmartCategoryFilter::All);
+        state.toggle_smart_candidate(0);
+        state.toggle_smart_candidate(1);
+        state.toggle_smart_candidate(2);
+        assert_eq!(state.selected_smart_indices(), vec![0, 1, 2]);
+
+        // Lowering max_tier back to Safe MUST prune Moderate & Risky selections!
+        state.set_smart_max_tier(SafetyTier::Safe);
+        assert_eq!(state.selected_smart_indices(), vec![0]);
+        assert_eq!(state.selected_smart_alloc_bytes(), 4096);
+    }
+
+    #[test]
+    fn test_duplicate_last_copy_guard_and_keep_newest_helper() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.dupes_report = Some(DuplicateReport {
+            groups: vec![
+                DuplicateGroup {
+                    hash: "aaa".to_string(),
+                    size_bytes: 10_000,
+                    reclaimable_bytes: 20_000,
+                    has_shared_clones: false,
+                    files: vec![
+                        dummy_dup_file("old.bin", 1, 1000, 12_288),
+                        dummy_dup_file("mid.bin", 2, 2000, 12_288),
+                        dummy_dup_file("newest.bin", 3, 3000, 12_288),
+                    ],
+                },
+                DuplicateGroup {
+                    hash: "bbb".to_string(),
+                    size_bytes: 5_000,
+                    reclaimable_bytes: 5_000,
+                    has_shared_clones: false,
+                    files: vec![
+                        dummy_dup_file("a_tie.bin", 4, 5000, 8_192),
+                        dummy_dup_file("b_tie.bin", 5, 5000, 8_192),
+                    ],
+                },
+            ],
+            total_duplicate_files: 3,
+            total_reclaimable_bytes: 25_000,
+            ..Default::default()
+        });
+
+        // Manual toggles in group 0 (3 copies): can select 2, 3rd MUST be refused!
+        assert_eq!(state.toggle_duplicate(0, 0), Ok(true));
+        assert_eq!(state.toggle_duplicate(0, 1), Ok(true));
+        assert!(state.toggle_duplicate(0, 2).is_err());
+        assert!(!state.dupes_selected.contains(&(0, 2)));
+
+        // Deselecting works.
+        assert_eq!(state.toggle_duplicate(0, 0), Ok(false));
+        assert_eq!(state.toggle_duplicate(0, 2), Ok(true));
+
+        // Keep-newest selects (0,0), (0,1) keeping newest (0,2); and in group 1 tie-breaks
+        // keeping lexicographically smallest path ("a_tie.bin" = idx 0) and selecting (1,1).
+        let count = state.select_duplicate_extras_keep_newest();
+        assert_eq!(count, 3);
+        assert!(!state.dupes_selected.contains(&(0, 2)));
+        assert!(state.dupes_selected.contains(&(0, 0)));
+        assert!(state.dupes_selected.contains(&(0, 1)));
+        assert!(!state.dupes_selected.contains(&(1, 0)));
+        assert!(state.dupes_selected.contains(&(1, 1)));
+        assert_eq!(state.selected_dupes_alloc_bytes(), 12_288 * 2 + 8_192);
+    }
+
+    #[test]
+    fn test_confirmation_staging_permanent_only_and_cancel_behavior() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.smart_report = Some(ScanReport {
+            candidates: vec![
+                dummy_candidate("user-caches", RuleCategory::SystemUserJunk, SafetyTier::Safe, 4096, false),
+                dummy_candidate("system-tmp", RuleCategory::SystemUserJunk, SafetyTier::Safe, 8192, true),
+            ],
+            local_snapshots: vec!["com.apple.TimeMachine.2026-12-27-000000.local".to_string()],
+            ..Default::default()
+        });
+
+        // Selecting only permanent-only item in Trash mode MUST refuse to stage silently.
+        state.toggle_smart_candidate(1);
+        assert!(state.stage_smart_cleanup_confirmation().is_err());
+        assert!(state.confirm_modal.is_none());
+
+        // Adding a trashable item stages only the trashable one and flags snapshots.
+        state.toggle_smart_candidate(0);
+        let modal = state.stage_smart_cleanup_confirmation().unwrap();
+        assert_eq!(modal.mode, ExecutionMode::Trash);
+        assert_eq!(modal.item_count, 1);
+        assert_eq!(modal.total_alloc_bytes, 4096);
+        assert!(modal.has_snapshots);
+        assert_eq!(modal.action, GuiAction::CleanSmart(vec![0]));
+        assert!(modal.summary.contains("Skipping 1 permanent-only"));
+
+        // Explicit Cancel dismisses modal without executing.
+        state.cancel_confirmation();
+        assert!(state.confirm_modal.is_none());
+        assert_eq!(state.status_message, "Action cancelled.");
+
+        // Re-staging and taking confirmed action consumes modal once.
+        assert!(state.stage_smart_cleanup_confirmation().is_ok());
+        assert!(state.take_confirmed_action().is_some());
+        assert!(state.confirm_modal.is_none());
+    }
+
+    #[test]
+    fn test_formatters_bytes_age_and_timestamp() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_age(42), "42s");
+        assert_eq!(format_age(125), "2m");
+        assert_eq!(format_age(7200), "2h");
+        assert_eq!(format_age(172_800), "2d");
+        assert_eq!(format_timestamp(0), "unknown");
+        // 2026-12-27 00:00:00 UTC = 1_798_329_600? Let's verify known epoch 1970-01-01 00:00:01 & 2024-02-29 12:34:56 UTC (leap day!)
+        assert_eq!(format_timestamp(1), "1970-01-01 00:00:01 UTC");
+        // 2024-02-29 12:34:56 UTC = 1709210096
+        assert_eq!(format_timestamp(1_709_210_096), "2024-02-29 12:34:56 UTC");
+    }
+}

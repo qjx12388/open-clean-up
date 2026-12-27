@@ -5,6 +5,7 @@ members = [
     "crates/ocu-safety",
     "crates/ocu-core",
     "crates/ocu-cli",
+    "crates/ocu-gui",
 ]
 
 [workspace.package]
@@ -46,5 +47,6 @@ tracing-subscriber = "0.3"
 clap = { version = "4.6", features = ["derive"] }
 ratatui = "0.30"
 crossterm = "0.29"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 criterion = "0.8"
 tempfile = "3"
