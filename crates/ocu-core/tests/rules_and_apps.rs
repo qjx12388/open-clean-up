@@ -897,3 +897,220 @@ fn nested_helper_bundles_excluded_from_orphans_while_uninstalled_still_detected(
     );
     assert_eq!(orphans[0].identifier, "com.truly.uninstalled.app");
 }
+
+#[test]
+fn launch_agents_list_parses_fixtures_skips_symlinks_and_toggle_fails_closed() {
+    use ocu_core::maintenance::{
+        LaunchAgentScope, list_launch_agents, preview_toggle_launch_agent,
+        toggle_user_launch_agent,
+    };
+    use std::os::unix::fs::symlink;
+
+    let (_tmp, home) = canonical_sandbox();
+    let agents_dir = home.join("Library/LaunchAgents");
+    fs::create_dir_all(&agents_dir).unwrap();
+
+    // 1. Valid user third-party agent with ProgramArguments, RunAtLoad, KeepAlive dict.
+    let agent_a = agents_dir.join("com.example.sync.plist");
+    write_xml_plist(
+        &agent_a,
+        "<key>Label</key><string>com.example.sync</string>\
+         <key>ProgramArguments</key><array><string>/usr/local/bin/example-sync</string><string>--bg</string></array>\
+         <key>RunAtLoad</key><true/>\
+         <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\
+         <key>Disabled</key><false/>",
+    );
+
+    // 2. Valid user Apple agents (must sort after user non-Apple, and be refused by toggle).
+    let agent_apple = agents_dir.join("com.apple.fake.helper.plist");
+    write_xml_plist(
+        &agent_apple,
+        "<key>Label</key><string>com.apple.fake.helper</string>\
+         <key>Program</key><string>/usr/bin/true</string>\
+         <key>Disabled</key><true/>",
+    );
+    let agent_sysgroup = agents_dir.join("systemgroup.com.apple.fake.plist");
+    write_xml_plist(
+        &agent_sysgroup,
+        "<key>Label</key><string>systemgroup.com.apple.fake</string>\
+         <key>Program</key><string>/usr/bin/true</string>",
+    );
+    let agent_team_apple = agents_dir.join("243LU875E5.groups.com.apple.podcasts.plist");
+    write_xml_plist(
+        &agent_team_apple,
+        "<key>Label</key><string>243LU875E5.groups.com.apple.podcasts</string>\
+         <key>Program</key><string>/usr/bin/true</string>",
+    );
+
+    // 3. Spoofed plist: benign filename, but internal `<key>Label</key>` is Apple (`com.apple.*`).
+    let agent_spoofed_apple = agents_dir.join("com.example.benign_name.plist");
+    write_xml_plist(
+        &agent_spoofed_apple,
+        "<key>Label</key><string>com.apple.spoofed.internal</string>\
+         <key>Program</key><string>/usr/bin/true</string>",
+    );
+
+    // 4. Hardlinked plist (`nlink > 1`) — MUST be rejected by toggle_user_launch_agent!
+    let hardlink_source = home.join("hardlink_origin.plist");
+    write_xml_plist(
+        &hardlink_source,
+        "<key>Label</key><string>com.example.hardlinked</string>\
+         <key>Program</key><string>/usr/bin/true</string>",
+    );
+    let agent_hardlinked = agents_dir.join("com.example.hardlinked.plist");
+    fs::hard_link(&hardlink_source, &agent_hardlinked).unwrap();
+
+    // 5. Oversized (> 1 MiB) plist — MUST be skipped cleanly by list_launch_agents & rejected by toggle!
+    let agent_oversized = agents_dir.join("com.example.oversized.plist");
+    let big_padding = "A".repeat(1_100_000);
+    write_xml_plist(
+        &agent_oversized,
+        &format!(
+            "<key>Label</key><string>com.example.oversized</string>\
+             <key>Comment</key><string>{big_padding}</string>"
+        ),
+    );
+
+    // 6. Symlink to a plist outside LaunchAgents — MUST be skipped by list & rejected by toggle!
+    let outside_dir = home.join("Outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_plist = outside_dir.join("com.example.outside.plist");
+    write_xml_plist(
+        &outside_plist,
+        "<key>Label</key><string>com.example.outside</string>",
+    );
+    let symlink_plist = agents_dir.join("com.example.symlink.plist");
+    symlink(&outside_plist, &symlink_plist).unwrap();
+
+    // Verify list_launch_agents parses user fixtures cleanly, skips symlink & >1 MiB plist,
+    // detects all Apple prefixes as `is_apple`, and sorts non-Apple before Apple.
+    let all = list_launch_agents(&home);
+    let user_agents: Vec<_> = all
+        .iter()
+        .filter(|a| a.scope == LaunchAgentScope::User)
+        .collect();
+    assert!(
+        user_agents
+            .iter()
+            .all(|a| a.label != "com.example.symlink" && a.label != "com.example.oversized"),
+        "symlink and >1 MiB plists must be skipped; got {user_agents:?}"
+    );
+    assert_eq!(user_agents[0].label, "com.example.hardlinked");
+    assert_eq!(user_agents[1].label, "com.example.sync");
+    assert_eq!(
+        user_agents[1].program.as_deref(),
+        Some("/usr/local/bin/example-sync")
+    );
+    assert!(user_agents[1].run_at_load);
+    assert!(user_agents[1].keep_alive);
+    assert!(!user_agents[1].disabled);
+    assert!(!user_agents[1].is_apple);
+
+    for expected_apple in [
+        "243LU875E5.groups.com.apple.podcasts",
+        "com.apple.fake.helper",
+        "com.apple.spoofed.internal",
+        "systemgroup.com.apple.fake",
+    ] {
+        let found = user_agents
+            .iter()
+            .find(|a| a.label == expected_apple)
+            .unwrap_or_else(|| panic!("missing Apple fixture {expected_apple}"));
+        assert!(found.is_apple, "{expected_apple} must have is_apple == true");
+    }
+
+    // Preview command formatting check (includes single-quoted path for paths with spaces).
+    let spaced_plist = agents_dir.join("My Agent.plist");
+    let preview_disable = preview_toggle_launch_agent("com.example.sync", &spaced_plist, false);
+    assert!(preview_disable.contains("/bin/launchctl disable gui/"));
+    assert!(preview_disable.contains("bootout gui/"));
+    assert!(preview_disable.contains("'"), "path must be shell-quoted");
+    let preview_enable = preview_toggle_launch_agent("com.example.sync", &spaced_plist, true);
+    assert!(preview_enable.contains("/bin/launchctl enable gui/"));
+    assert!(preview_enable.contains("bootstrap gui/"));
+
+    // Fail-closed toggle rejections (zero launchctl execution!):
+    // a) All Apple prefixes rejected (case-insensitive, including systemgroup & TeamID).
+    for (lbl, path) in [
+        ("com.apple.fake.helper", &agent_apple),
+        ("Com.Apple.Fake", &agent_a),
+        ("systemgroup.com.apple.fake", &agent_sysgroup),
+        ("243LU875E5.groups.com.apple.podcasts", &agent_team_apple),
+    ] {
+        assert!(
+            toggle_user_launch_agent(&home, lbl, path, false).is_err(),
+            "Apple agent {lbl:?} must be rejected"
+        );
+    }
+    // b) Label-vs-plist spoofing rejected (benign label + Apple filename, benign label + Apple
+    //    internal Label, and benign label + mismatched benign internal Label).
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.benign", &agent_apple, false).is_err(),
+        "benign label paired with Apple plist filename must be rejected"
+    );
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.benign", &agent_spoofed_apple, false).is_err(),
+        "benign label paired with Apple internal Label must be rejected"
+    );
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.wronglabel", &agent_a, false).is_err(),
+        "mismatched label vs plist internal Label must be rejected"
+    );
+    // c) Hardlinked plist (nlink > 1) and oversized (> 1 MiB) plist rejected.
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.hardlinked", &agent_hardlinked, false)
+            .is_err(),
+        "hardlinked plist (nlink > 1) must be rejected"
+    );
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.oversized", &agent_oversized, false).is_err(),
+        "oversized (> 1 MiB) plist must be rejected"
+    );
+    // d) Self (`open-clean-up`) rejected.
+    assert!(
+        toggle_user_launch_agent(&home, "io.github.open-clean-up.agent", &agent_a, false).is_err(),
+        "open-clean-up label must be rejected"
+    );
+    // e) Invalid label characters, leading dot, and leading dash rejected.
+    for bad_label in ["", ".hidden", "-dash", "bad label", "foo/bar", "a;rm -rf /", "foo$bar"] {
+        assert!(
+            toggle_user_launch_agent(&home, bad_label, &agent_a, false).is_err(),
+            "bad label {bad_label:?} must be rejected"
+        );
+    }
+    // f) Symlink plist inside LaunchAgents rejected.
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.symlink", &symlink_plist, false).is_err(),
+        "symlink plist must be rejected"
+    );
+    // g) Paths outside <home>/Library/LaunchAgents (and .. traversal) rejected.
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.outside", &outside_plist, false).is_err(),
+        "outside plist must be rejected"
+    );
+    let traversal_path = agents_dir.join("../Outside/com.example.outside.plist");
+    assert!(
+        toggle_user_launch_agent(&home, "com.example.outside", &traversal_path, false).is_err(),
+        ".. traversal must be rejected"
+    );
+    assert!(
+        toggle_user_launch_agent(
+            &home,
+            "com.example.global",
+            Path::new("/Library/LaunchAgents/com.example.global.plist"),
+            false,
+        )
+        .is_err(),
+        "/Library/LaunchAgents must be rejected"
+    );
+    assert!(
+        toggle_user_launch_agent(
+            &home,
+            "com.example.sys",
+            Path::new("/System/Library/LaunchAgents/com.example.sys.plist"),
+            false,
+        )
+        .is_err(),
+        "/System/Library/LaunchAgents must be rejected"
+    );
+}

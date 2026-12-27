@@ -167,6 +167,7 @@ pub struct MountInfo {
     pub is_local: bool,
     pub is_rdonly: bool,
     pub bavail_bytes: u64,
+    pub total_bytes: u64,
     pub mnt_on_name: PathBuf,
     pub mnt_from_name: String,
 }
@@ -649,6 +650,7 @@ pub fn fstatfs_info(fd: BorrowedFd<'_>) -> Result<MountInfo, SysError> {
     let mnt_from_name = c_char_array_to_string(&sfs.f_mntfromname);
     let mnt_flags = sfs.f_flags;
     let bavail_bytes = (sfs.f_bavail).saturating_mul(sfs.f_bsize as u64);
+    let total_bytes = (sfs.f_blocks).saturating_mul(sfs.f_bsize as u64);
 
     Ok(MountInfo {
         fs_type,
@@ -656,6 +658,7 @@ pub fn fstatfs_info(fd: BorrowedFd<'_>) -> Result<MountInfo, SysError> {
         is_local: (mnt_flags & MNT_LOCAL) != 0,
         is_rdonly: (mnt_flags & MNT_RDONLY) != 0,
         bavail_bytes,
+        total_bytes,
         mnt_on_name,
         mnt_from_name,
     })
