@@ -444,12 +444,17 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .min_w_0()
                 .px_3()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_center()
-                .text_xs()
-                .text_color(c(TEXT_SECONDARY))
-                .child("Computing full Library footprint & Team-ID Group Container ref-counts…"),
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_xs()
+                        .text_color(c(TEXT_SECONDARY))
+                        .child("Computing full Library footprint & Team-ID Group Container ref-counts…"),
+                ),
         );
     } else if let Some(fp) = state
         .active_footprint
