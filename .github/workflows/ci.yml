@@ -19,7 +19,7 @@ env:
 jobs:
   test-and-lint:
     name: Test & Lint (macOS arm64)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -48,7 +48,7 @@ jobs:
 
   cross-check-x86_64:
     name: Cross-Check (x86_64-apple-darwin)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
