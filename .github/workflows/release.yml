@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. 0.0.1); defaults to Cargo.toml workspace version"
+        description: "Release tag (e.g. v0.1.0); defaults to Cargo.toml workspace version"
         required: false
         type: string
 
@@ -66,6 +66,14 @@ jobs:
             exit 1
           fi
 
+          PLIST_PATH="crates/ocu-gui/resources/Info.plist"
+          PLIST_SHORT_VERSION="$(plutil -extract CFBundleShortVersionString raw "$PLIST_PATH")"
+          PLIST_BUNDLE_VERSION="$(plutil -extract CFBundleVersion raw "$PLIST_PATH")"
+          if [ "$PLIST_SHORT_VERSION" != "$TAG_VERSION" ] || [ "$PLIST_BUNDLE_VERSION" != "$TAG_VERSION" ]; then
+            echo "ERROR: $PLIST_PATH versions (short='$PLIST_SHORT_VERSION', bundle='$PLIST_BUNDLE_VERSION') do not match release version '$TAG_VERSION'" >&2
+            exit 1
+          fi
+
           echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
           echo "VERSION=$TAG_VERSION" >> "$GITHUB_ENV"
           echo "Validated release tag=$RAW_TAG version=$TAG_VERSION"
@@ -81,7 +89,7 @@ jobs:
       - name: Build x86_64-apple-darwin release binary
         run: cargo build --release --target x86_64-apple-darwin
 
-      - name: Assemble and verify universal binary
+      - name: Assemble and verify universal binaries
         shell: bash
         run: |
           set -euo pipefail
@@ -95,7 +103,14 @@ jobs:
           ./target/aarch64-apple-darwin/release/open-clean-up --version
           ./dist/universal/open-clean-up --version
 
-      - name: Package tarballs and SHA256SUMS
+          lipo -create \
+            target/aarch64-apple-darwin/release/open-clean-up-gui \
+            target/x86_64-apple-darwin/release/open-clean-up-gui \
+            -output dist/universal/open-clean-up-gui
+          chmod +x dist/universal/open-clean-up-gui
+          lipo -info dist/universal/open-clean-up-gui
+
+      - name: Package CLI tarballs, macOS .app bundles, and SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
@@ -116,13 +131,31 @@ jobs:
             fi
           }
 
+          stage_and_pack_app() {
+            local arch="$1"
+            local bin_path="$2"
+            local stage="dist/app-stage-${arch}"
+            local archive="dist/Open-Clean-Up-${VERSION}-${arch}.app.zip"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            OCU_SKIP_BUILD=1 BIN_SRC="$(pwd)/$bin_path" ./scripts/package-app.sh "$stage"
+            plutil -lint "$stage/Open Clean Up.app/Contents/Info.plist"
+            codesign --force --deep --sign - "$stage/Open Clean Up.app"
+            codesign --verify --deep --strict "$stage/Open Clean Up.app"
+            ditto -c -k --sequesterRsrc --keepParent "$stage/Open Clean Up.app" "$archive"
+          }
+
           stage_and_pack "aarch64-apple-darwin" "target/aarch64-apple-darwin/release/open-clean-up"
           stage_and_pack "x86_64-apple-darwin" "target/x86_64-apple-darwin/release/open-clean-up"
           stage_and_pack "universal-apple-darwin" "dist/universal/open-clean-up"
 
+          stage_and_pack_app "aarch64-apple-darwin" "target/aarch64-apple-darwin/release/open-clean-up-gui"
+          stage_and_pack_app "x86_64-apple-darwin" "target/x86_64-apple-darwin/release/open-clean-up-gui"
+          stage_and_pack_app "universal-apple-darwin" "dist/universal/open-clean-up-gui"
+
           (
             cd dist
-            shasum -a 256 open-clean-up-*.tar.gz > SHA256SUMS.txt
+            shasum -a 256 open-clean-up-*.tar.gz Open-Clean-Up-*.app.zip > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -134,15 +167,31 @@ jobs:
         run: |
           set -euo pipefail
           cat > dist/release-notes.md <<EOF
-          ## Prebuilt macOS Binaries (\`${VERSION}\`)
+          ## Prebuilt macOS Downloads (\`${VERSION}\`)
+
+          ### Desktop App (\`Open Clean Up.app\`)
+
+          | Target | Archive |
+          |---|---|
+          | Apple Silicon (M1–M4) | \`Open-Clean-Up-${VERSION}-aarch64-apple-darwin.app.zip\` |
+          | Intel Mac | \`Open-Clean-Up-${VERSION}-x86_64-apple-darwin.app.zip\` |
+          | Universal (arm64 + x86_64) | \`Open-Clean-Up-${VERSION}-universal-apple-darwin.app.zip\` |
+
+          \`\`\`bash
+          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Open-Clean-Up-${VERSION}-universal-apple-darwin.app.zip"
+          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS.txt"
+          shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+          ditto -x -k "Open-Clean-Up-${VERSION}-universal-apple-darwin.app.zip" /Applications
+          open -a "/Applications/Open Clean Up.app"
+          \`\`\`
+
+          ### CLI / TUI Binary (\`open-clean-up\`)
 
           | Target | Archive |
           |---|---|
           | Apple Silicon (M1–M4) | \`open-clean-up-${VERSION}-aarch64-apple-darwin.tar.gz\` |
           | Intel Mac | \`open-clean-up-${VERSION}-x86_64-apple-darwin.tar.gz\` |
           | Universal (arm64 + x86_64) | \`open-clean-up-${VERSION}-universal-apple-darwin.tar.gz\` |
-
-          ### Quick Install & Checksum Verification
 
           \`\`\`bash
           curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/open-clean-up-${VERSION}-universal-apple-darwin.tar.gz"
@@ -157,11 +206,13 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
               dist/open-clean-up-*.tar.gz \
+              dist/Open-Clean-Up-*.app.zip \
               dist/SHA256SUMS.txt \
               --clobber
           elif [ "$EVENT_NAME" = "push" ]; then
             gh release create "$RELEASE_TAG" \
               dist/open-clean-up-*.tar.gz \
+              dist/Open-Clean-Up-*.app.zip \
               dist/SHA256SUMS.txt \
               --verify-tag \
               --title "open-clean-up ${RELEASE_TAG}" \
@@ -170,6 +221,7 @@ jobs:
           else
             gh release create "$RELEASE_TAG" \
               dist/open-clean-up-*.tar.gz \
+              dist/Open-Clean-Up-*.app.zip \
               dist/SHA256SUMS.txt \
               --title "open-clean-up ${RELEASE_TAG}" \
               --notes-file dist/release-notes.md \
