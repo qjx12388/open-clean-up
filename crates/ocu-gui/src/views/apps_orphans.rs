@@ -385,14 +385,11 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .flex_col()
                 .gap_0p5()
                 .w_full()
-                .min_w_0()
                 .child(
                     div()
                         .w_full()
-                        .min_w_0()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .truncate()
                         .child(format!(
                             "Bundle: {}",
                             if selected_app.bundle_id.is_empty() {
@@ -405,10 +402,8 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .child(
                     div()
                         .w_full()
-                        .min_w_0()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .truncate()
                         .child(format!(
                             "Team: {}  •  v{}",
                             selected_app.team_id.as_deref().unwrap_or("none"),
