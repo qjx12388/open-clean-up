@@ -21,7 +21,7 @@ env:
 jobs:
   release:
     name: Build & Publish macOS Release
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,7 +35,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-release-universal
+          key: macos-intel-release-universal
 
       - name: Resolve and validate release tag against Cargo.toml
         shell: bash
@@ -100,7 +100,11 @@ jobs:
             -output dist/universal/open-clean-up
           chmod +x dist/universal/open-clean-up
           lipo -info dist/universal/open-clean-up
-          ./target/aarch64-apple-darwin/release/open-clean-up --version
+          if [ "$(uname -m)" = "arm64" ]; then
+            ./target/aarch64-apple-darwin/release/open-clean-up --version
+          else
+            ./target/x86_64-apple-darwin/release/open-clean-up --version
+          fi
           ./dist/universal/open-clean-up --version
 
           lipo -create \

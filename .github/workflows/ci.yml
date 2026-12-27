@@ -18,8 +18,8 @@ env:
 
 jobs:
   test-and-lint:
-    name: Test & Lint (macOS arm64)
-    runs-on: macos-latest
+    name: Test & Lint (macOS x86_64)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,7 +32,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-arm64-ci
+          key: macos-intel-ci
 
       - name: Check workspace
         run: cargo check --workspace --all-targets
@@ -46,22 +46,22 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-  cross-check-x86_64:
-    name: Cross-Check (x86_64-apple-darwin)
-    runs-on: macos-latest
+  cross-check-aarch64:
+    name: Cross-Check (aarch64-apple-darwin)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable toolchain with x86_64 target
+      - name: Install Rust stable toolchain with aarch64 target
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: x86_64-apple-darwin-ci
+          key: aarch64-apple-darwin-ci
 
-      - name: Cross-check x86_64-apple-darwin
-        run: cargo check --workspace --target x86_64-apple-darwin
+      - name: Cross-check aarch64-apple-darwin
+        run: cargo check --workspace --target aarch64-apple-darwin
