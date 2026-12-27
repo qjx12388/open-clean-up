@@ -160,12 +160,11 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                                 div()
                                     .text_xs()
                                     .text_color(c(TEXT_MUTED))
-                                    .child(format!(
-                                        "{}  •  {}  •  {} ok / {} fail",
-                                        format_timestamp(tx.ts_unix_secs),
-                                        tx.mode,
+                                    .child(locale.fmt_tx_row_meta(
+                                        &format_timestamp(tx.ts_unix_secs),
+                                        &tx.mode,
                                         tx.succeeded,
-                                        tx.failed
+                                        tx.failed,
                                     )),
                             ),
                     )

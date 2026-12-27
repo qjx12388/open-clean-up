@@ -662,7 +662,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                         div()
                             .text_xs()
                             .text_color(c(TEXT_MUTED))
-                            .child(cand.category.as_str()),
+                            .child(locale.rule_category(cand.category)),
                     ),
             )
             .child(

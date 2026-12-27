@@ -12,6 +12,7 @@ use crate::state::{
 use ocu_core::apps::FootprintKind;
 use ocu_core::executor::ExecutionMode;
 use ocu_core::maintenance::MaintenanceAction;
+use ocu_core::rules::RuleCategory;
 use ocu_safety::SafetyTier;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -214,6 +215,16 @@ impl Locale {
             SmartCategoryFilter::Developer => t.cat_developer,
             SmartCategoryFilter::Browsers => t.cat_browsers,
             SmartCategoryFilter::Trash => t.cat_trash,
+        }
+    }
+
+    pub const fn rule_category(self, cat: RuleCategory) -> &'static str {
+        let t = self.t();
+        match cat {
+            RuleCategory::SystemUserJunk => t.cat_system_user,
+            RuleCategory::Developer => t.cat_developer,
+            RuleCategory::Browsers => t.cat_browsers,
+            RuleCategory::Trash => t.cat_trash,
         }
     }
 
@@ -1479,6 +1490,303 @@ impl Locale {
         }
     }
 
+    pub fn fmt_confirm_orphans_title(self, mode: ExecutionMode) -> String {
+        let m = self.mode_display(mode);
+        match self {
+            Self::En => format!("Clean Orphaned Leftovers ({m})"),
+            Self::ZhCn => format!("清理残留文件（{m}）"),
+            Self::Ja => format!("残留データの削除（{m}）"),
+            Self::Ko => format!("잔여 파일 정리 ({m})"),
+            Self::Es => format!("Limpiar restos huérfanos ({m})"),
+        }
+    }
+
+    pub fn fmt_confirm_orphans_summary(self, count: usize, size: &str) -> String {
+        let risk = self.t().tier_risky;
+        match self {
+            Self::En => format!("Remove {count} orphaned leftover item(s) [{risk}] totaling {size}."),
+            Self::ZhCn => format!("移除 {count} 个残留项 [{risk}]，共 {size}。"),
+            Self::Ja => format!("残留データ {count} 件 [{risk}]（合計 {size}）を削除します。"),
+            Self::Ko => format!("잔여 항목 {count}개 [{risk}] (총 {size})를 제거합니다."),
+            Self::Es => format!("Eliminar {count} resto(s) huérfano(s) [{risk}], {size} en total."),
+        }
+    }
+
+    pub fn fmt_confirm_space_title(self, mode: ExecutionMode) -> String {
+        let m = self.mode_display(mode);
+        match self {
+            Self::En => format!("Space Lens Remove ({m})"),
+            Self::ZhCn => format!("空间透镜移除（{m}）"),
+            Self::Ja => format!("スペースレンズ削除（{m}）"),
+            Self::Ko => format!("스페이스 렌즈 제거 ({m})"),
+            Self::Es => format!("Eliminar desde Mapa espacial ({m})"),
+        }
+    }
+
+    pub fn fmt_confirm_space_summary(self, path: &str, size: &str, files: u64) -> String {
+        let f = self.fmt_files(files);
+        match self {
+            Self::En => format!("Remove directory {path} ({size}, {f}) via SafetyGate."),
+            Self::ZhCn => format!("通过 SafetyGate 移除目录 {path}（{size}，{f}）。"),
+            Self::Ja => format!("SafetyGate 経由でフォルダ {path}（{size}、{f}）を削除します。"),
+            Self::Ko => format!("SafetyGate를 통해 폴더 {path} ({size}, {f})를 제거합니다."),
+            Self::Es => format!("Eliminar carpeta {path} ({size}, {f}) mediante SafetyGate."),
+        }
+    }
+
+    pub fn fmt_confirm_large_title(self, mode: ExecutionMode) -> String {
+        let m = self.mode_display(mode);
+        match self {
+            Self::En => format!("Remove Large Files ({m})"),
+            Self::ZhCn => format!("移除大文件（{m}）"),
+            Self::Ja => format!("大きなファイルの削除（{m}）"),
+            Self::Ko => format!("대용량 파일 제거 ({m})"),
+            Self::Es => format!("Eliminar archivos grandes ({m})"),
+        }
+    }
+
+    pub fn fmt_confirm_large_summary(self, count: usize, size: &str) -> String {
+        match self {
+            Self::En => format!("Remove {count} selected file(s) totaling {size} via SafetyGate."),
+            Self::ZhCn => format!("通过 SafetyGate 移除所选 {count} 个文件，共 {size}。"),
+            Self::Ja => format!("SafetyGate 経由で選択した {count} 件（合計 {size}）を削除します。"),
+            Self::Ko => format!("SafetyGate를 통해 선택한 파일 {count}개(총 {size})를 제거합니다."),
+            Self::Es => format!("Eliminar {count} archivo(s) ({size}) mediante SafetyGate."),
+        }
+    }
+
+    pub fn fmt_confirm_dupes_title(self, mode: ExecutionMode) -> String {
+        let m = self.mode_display(mode);
+        match self {
+            Self::En => format!("Remove Duplicates ({m})"),
+            Self::ZhCn => format!("移除重复文件（{m}）"),
+            Self::Ja => format!("重複ファイルの削除（{m}）"),
+            Self::Ko => format!("중복 파일 제거 ({m})"),
+            Self::Es => format!("Eliminar duplicados ({m})"),
+        }
+    }
+
+    pub fn fmt_confirm_dupes_summary(self, count: usize, size: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Remove {count} duplicate copy/copies (~{size} reclaimable; at least 1 copy kept per group)."
+            ),
+            Self::ZhCn => format!("移除 {count} 份重复副本（预计可释放 {size}；每组至少保留 1 份）。"),
+            Self::Ja => format!("重複コピー {count} 件（約 {size} 解放可能・各グループ最低 1 件保持）を削除します。"),
+            Self::Ko => format!("중복 사본 {count}개(약 {size} 확보 가능, 그룹당 최소 1개 유지)를 제거합니다."),
+            Self::Es => format!(
+                "Eliminar {count} copia(s) duplicada(s) (~{size} recuperables; ≥ 1 copia conservada por grupo)."
+            ),
+        }
+    }
+
+    pub fn fmt_confirm_restore_title(self, tx_id: &str) -> String {
+        match self {
+            Self::En => format!("Restore Transaction {tx_id}"),
+            Self::ZhCn => format!("恢复事务 {tx_id}"),
+            Self::Ja => format!("トランザクションを復元: {tx_id}"),
+            Self::Ko => format!("트랜잭션 복구: {tx_id}"),
+            Self::Es => format!("Restaurar transacción {tx_id}"),
+        }
+    }
+
+    pub fn fmt_confirm_restore_summary(self, count: usize, tx_id: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Restore {count} trashed item(s) from {tx_id} back to their original paths using RENAME_EXCL (refuses to overwrite existing files)."
+            ),
+            Self::ZhCn => format!(
+                "将 {tx_id} 中的 {count} 项通过 RENAME_EXCL 恢复至原路径（拒绝覆盖现有文件）。"
+            ),
+            Self::Ja => format!(
+                "{tx_id} の {count} 件を RENAME_EXCL で元のパスへ復元します（既存ファイルは上書きしません）。"
+            ),
+            Self::Ko => format!(
+                "{tx_id}의 {count}개 항목을 RENAME_EXCL로 원래 경로에 복구합니다(기존 파일 덮어쓰기 거부)."
+            ),
+            Self::Es => format!(
+                "Restaurar {count} elemento(s) de {tx_id} a su ruta original con RENAME_EXCL (no sobrescribe archivos existentes)."
+            ),
+        }
+    }
+
+    pub fn fmt_confirm_maint_title(self) -> String {
+        match self {
+            Self::En => "Run macOS Maintenance Action".to_string(),
+            Self::ZhCn => "执行 macOS 维护操作".to_string(),
+            Self::Ja => "macOS メンテナンスの実行".to_string(),
+            Self::Ko => "macOS 유지관리 작업 실행".to_string(),
+            Self::Es => "Ejecutar mantenimiento de macOS".to_string(),
+        }
+    }
+
+    pub fn fmt_confirm_maint_summary(
+        self,
+        action: MaintenanceAction,
+        needs_admin_note: bool,
+    ) -> String {
+        let desc = self.maintenance_desc(action);
+        let cmd = action.preview_command();
+        let mut s = match self {
+            Self::En => format!("{desc} Command: `{cmd}`"),
+            Self::ZhCn => format!("{desc} 命令：`{cmd}`"),
+            Self::Ja => format!("{desc} コマンド: `{cmd}`"),
+            Self::Ko => format!("{desc} 명령: `{cmd}`"),
+            Self::Es => format!("{desc} Comando: `{cmd}`"),
+        };
+        if needs_admin_note {
+            let note = match self {
+                Self::En => " Note: this command may require administrator privileges if macOS denies non-root execution.",
+                Self::ZhCn => " 注意：若 macOS 拒绝非 root 执行，此命令可能需要管理员权限。",
+                Self::Ja => " 注意: 非 root での実行が拒否された場合、管理者権限が必要になります。",
+                Self::Ko => " 참고: macOS가 비-root 실행을 거부하면 관리자 권한이 필요할 수 있습니다.",
+                Self::Es => " Nota: puede requerir privilegios de administrador si macOS deniega la ejecución sin root.",
+            };
+            s.push_str(note);
+        }
+        s
+    }
+
+    pub fn fmt_busy_toggle_agent(self, enable: bool, label: &str) -> String {
+        match (self, enable) {
+            (Self::En, true) => format!("Enabling LaunchAgent {label}…"),
+            (Self::En, false) => format!("Disabling LaunchAgent {label}…"),
+            (Self::ZhCn, true) => format!("正在启用 LaunchAgent {label}…"),
+            (Self::ZhCn, false) => format!("正在禁用 LaunchAgent {label}…"),
+            (Self::Ja, true) => format!("LaunchAgent {label} を有効化中…"),
+            (Self::Ja, false) => format!("LaunchAgent {label} を無効化中…"),
+            (Self::Ko, true) => format!("LaunchAgent {label} 활성화 중…"),
+            (Self::Ko, false) => format!("LaunchAgent {label} 비활성화 중…"),
+            (Self::Es, true) => format!("Activando LaunchAgent {label}…"),
+            (Self::Es, false) => format!("Desactivando LaunchAgent {label}…"),
+        }
+    }
+
+    pub fn fmt_status_footprint_loaded(self, name: &str, count: usize, size: &str) -> String {
+        match self {
+            Self::En => format!("Loaded footprint for {name}: {count} item(s), {size} deletable."),
+            Self::ZhCn => format!("已加载 {name} 的占用明细：{count} 项，可删除 {size}。"),
+            Self::Ja => format!("{name} の構成を読み込みました: {count} 件、削除可能 {size}。"),
+            Self::Ko => format!("{name} 구성 불러옴: {count}개 항목, 삭제 가능 {size}."),
+            Self::Es => format!("Huella cargada de {name}: {count} elemento(s), {size} eliminables."),
+        }
+    }
+
+    pub fn fmt_status_tx_records_loaded(self, count: usize, tx_id: &str) -> String {
+        match self {
+            Self::En => format!("Loaded {count} audit record(s) for {tx_id}."),
+            Self::ZhCn => format!("已加载 {tx_id} 的 {count} 条审计记录。"),
+            Self::Ja => format!("{tx_id} の監査記録 {count} 件を読み込みました。"),
+            Self::Ko => format!("{tx_id}의 감사 기록 {count}건을 불러왔습니다."),
+            Self::Es => format!("Se cargaron {count} registro(s) de {tx_id}."),
+        }
+    }
+
+    pub fn fmt_status_restore_done(
+        self,
+        dry_run: bool,
+        tx_id: &str,
+        restored: u64,
+        skipped: u64,
+        failed: u64,
+    ) -> String {
+        match (self, dry_run) {
+            (Self::En, true) => format!("Dry-run restore {tx_id} finished: {restored} restored, {skipped} skipped, {failed} failed."),
+            (Self::En, false) => format!("Restore {tx_id} finished: {restored} restored, {skipped} skipped, {failed} failed."),
+            (Self::ZhCn, true) => format!("试运行恢复 {tx_id} 完成：恢复 {restored}，跳过 {skipped}，失败 {failed}。"),
+            (Self::ZhCn, false) => format!("恢复 {tx_id} 完成：恢复 {restored}，跳过 {skipped}，失败 {failed}。"),
+            (Self::Ja, true) => format!("シミュレーション復元 {tx_id} 完了: 復元 {restored}、スキップ {skipped}、失敗 {failed}。"),
+            (Self::Ja, false) => format!("復元 {tx_id} 完了: 復元 {restored}、スキップ {skipped}、失敗 {failed}。"),
+            (Self::Ko, true) => format!("모의 복구 {tx_id} 완료: 복구 {restored}, 건너뜀 {skipped}, 실패 {failed}."),
+            (Self::Ko, false) => format!("복구 {tx_id} 완료: 복구 {restored}, 건너뜀 {skipped}, 실패 {failed}."),
+            (Self::Es, true) => format!("Simulación de restauración {tx_id}: {restored} restaurados, {skipped} omitidos, {failed} fallos."),
+            (Self::Es, false) => format!("Restauración {tx_id}: {restored} restaurados, {skipped} omitidos, {failed} fallos."),
+        }
+    }
+
+    pub fn fmt_status_maintenance_done(self, applied: bool, cmd: &str) -> String {
+        match (self, applied) {
+            (Self::En, true) => format!("Maintenance succeeded: `{cmd}`."),
+            (Self::En, false) => format!("Maintenance preview: `{cmd}`."),
+            (Self::ZhCn, true) => format!("维护命令执行成功：`{cmd}`。"),
+            (Self::ZhCn, false) => format!("维护命令预览：`{cmd}`。"),
+            (Self::Ja, true) => format!("メンテナンス成功: `{cmd}`。"),
+            (Self::Ja, false) => format!("メンテナンスプレビュー: `{cmd}`。"),
+            (Self::Ko, true) => format!("유지관리 성공: `{cmd}`."),
+            (Self::Ko, false) => format!("유지관리 미리보기: `{cmd}`."),
+            (Self::Es, true) => format!("Mantenimiento completado: `{cmd}`."),
+            (Self::Es, false) => format!("Vista previa de mantenimiento: `{cmd}`."),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fmt_status_execution_done(
+        self,
+        action_label: &str,
+        mode: ExecutionMode,
+        reclaimed: &str,
+        count: usize,
+        errors: u64,
+        tx_id: &str,
+        skipped_perm_only: usize,
+        skipped_blocked: usize,
+    ) -> String {
+        let m = self.mode_display(mode);
+        let mut parts = vec![match self {
+            Self::En => format!(
+                "{action_label} ({}) completed: {reclaimed} reclaimed across {count} item(s), {errors} error(s) [tx {tx_id}].",
+                mode.as_str()
+            ),
+            Self::ZhCn => format!(
+                "{action_label}（{m}）完成：已释放 {reclaimed}（共 {count} 项），{errors} 个错误 [事务 {tx_id}]。"
+            ),
+            Self::Ja => format!(
+                "{action_label}（{m}）完了: {count} 件で {reclaimed} 解放、エラー {errors} 件 [tx {tx_id}]。"
+            ),
+            Self::Ko => format!(
+                "{action_label} ({m}) 완료: {count}개 항목에서 {reclaimed} 확보, 오류 {errors}건 [tx {tx_id}]."
+            ),
+            Self::Es => format!(
+                "{action_label} ({m}) completado: {reclaimed} recuperados en {count} elemento(s), {errors} error(es) [tx {tx_id}]."
+            ),
+        }];
+        if skipped_perm_only > 0 {
+            parts.push(match self {
+                Self::En => format!("Skipped {skipped_perm_only} permanent-only item(s) in Trash mode."),
+                Self::ZhCn => format!("废纸篓模式下已跳过 {skipped_perm_only} 个仅限永删项。"),
+                Self::Ja => format!("ゴミ箱モードで完全削除専用 {skipped_perm_only} 件をスキップしました。"),
+                Self::Ko => format!("휴지통 모드에서 영구 전용 {skipped_perm_only}개를 건너뛰었습니다."),
+                Self::Es => format!("Omitidos {skipped_perm_only} elemento(s) de eliminación permanente."),
+            });
+        }
+        if skipped_blocked > 0 {
+            parts.push(match self {
+                Self::En => format!("{skipped_blocked} item(s) blocked by SafetyGate."),
+                Self::ZhCn => format!("{skipped_blocked} 项被 SafetyGate 拦截。"),
+                Self::Ja => format!("{skipped_blocked} 件が SafetyGate でブロックされました。"),
+                Self::Ko => format!("{skipped_blocked}개 항목이 SafetyGate에 의해 차단됨."),
+                Self::Es => format!("{skipped_blocked} elemento(s) bloqueado(s) por SafetyGate."),
+            });
+        }
+        parts.join(" ")
+    }
+
+    pub fn fmt_tx_row_meta(self, ts: &str, mode_raw: &str, ok: u64, fail: u64) -> String {
+        let mode = match mode_raw {
+            "trash" => self.mode_display(ExecutionMode::Trash),
+            "permanent" => self.mode_display(ExecutionMode::Permanent),
+            "dry_run" | "dry-run" => self.mode_display(ExecutionMode::DryRun),
+            other => other,
+        };
+        match self {
+            Self::En => format!("{ts}  •  {mode}  •  {ok} ok / {fail} fail"),
+            Self::ZhCn => format!("{ts}  •  {mode}  •  成功 {ok} / 失败 {fail}"),
+            Self::Ja => format!("{ts}  •  {mode}  •  成功 {ok} / 失敗 {fail}"),
+            Self::Ko => format!("{ts}  •  {mode}  •  성공 {ok} / 실패 {fail}"),
+            Self::Es => format!("{ts}  •  {mode}  •  {ok} ok / {fail} fallo"),
+        }
+    }
+
     pub fn fmt_menu_check(label: &str, checked: bool) -> String {
         if checked {
             format!("✓ {label}")
@@ -1761,6 +2069,9 @@ pub struct Strings {
     // Applications view
     pub apps_tab_installed: &'static str,
     pub apps_tab_orphans: &'static str,
+    pub apps_badge_sys: &'static str,
+    pub apps_badge_run: &'static str,
+    pub apps_badge_app: &'static str,
     pub apps_filter_user: &'static str,
     pub apps_filter_running: &'static str,
     pub apps_filter_system: &'static str,
@@ -2103,6 +2414,9 @@ const EN: Strings = Strings {
     apps_orphans_empty_s: "Refresh Apps & Orphans to scan ~/Library for reverse-DNS leftovers from uninstalled apps.",
     apps_select_all_del: "Select All Deletable",
     apps_clean_orphans: "Clean Selected Orphans",
+    apps_badge_sys: "SYS",
+    apps_badge_run: "RUN",
+    apps_badge_app: "APP",
 
     clutter_tab_large: "Large & Old Files",
     clutter_tab_dupes: "Duplicates",
@@ -2417,6 +2731,9 @@ const ZH_CN: Strings = Strings {
     apps_orphans_empty_s: "刷新以扫描 ~/Library 中已卸载应用的反向域名残留。",
     apps_select_all_del: "全选可删除项",
     apps_clean_orphans: "清理所选残留",
+    apps_badge_sys: "系统",
+    apps_badge_run: "运行",
+    apps_badge_app: "应用",
 
     clutter_tab_large: "大文件与旧文件",
     clutter_tab_dupes: "重复文件",
@@ -2731,6 +3048,9 @@ const JA: Strings = Strings {
     apps_orphans_empty_s: "更新を押して ~/Library 内の未登録アプリ残留を検索します。",
     apps_select_all_del: "削除可能を全選択",
     apps_clean_orphans: "選択した残留を削除",
+    apps_badge_sys: "SYS",
+    apps_badge_run: "実行",
+    apps_badge_app: "APP",
 
     clutter_tab_large: "大きな/古いファイル",
     clutter_tab_dupes: "重複ファイル",
@@ -3045,6 +3365,9 @@ const KO: Strings = Strings {
     apps_orphans_empty_s: "새로고침을 눌러 ~/Library의 미설치 앱 잔여물을 검색하세요.",
     apps_select_all_del: "삭제 가능 전체 선택",
     apps_clean_orphans: "선택한 잔여물 정리",
+    apps_badge_sys: "시스템",
+    apps_badge_run: "실행",
+    apps_badge_app: "앱",
 
     clutter_tab_large: "대용량/오래된 파일",
     clutter_tab_dupes: "중복 파일",
@@ -3359,6 +3682,9 @@ const ES: Strings = Strings {
     apps_orphans_empty_s: "Actualiza para buscar restos de apps desinstaladas en ~/Library.",
     apps_select_all_del: "Sel. eliminables",
     apps_clean_orphans: "Limpiar huérfanos",
+    apps_badge_sys: "SIS",
+    apps_badge_run: "ACT",
+    apps_badge_app: "APP",
 
     clutter_tab_large: "Grandes y antiguos",
     clutter_tab_dupes: "Duplicados",

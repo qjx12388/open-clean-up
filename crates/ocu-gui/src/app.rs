@@ -384,9 +384,8 @@ impl CleanUpApp {
             cx.notify();
             return;
         }
-        self.state.footprint_loading = true;
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
-        self.state.begin_busy(
+        self.state.begin_footprint_busy(
             self.state
                 .locale
                 .fmt_status_loading_footprint(&app.display_name),
@@ -646,9 +645,8 @@ impl CleanUpApp {
                 plist_path,
                 enable,
             } => {
-                let verb = if enable { "Enabling" } else { "Disabling" };
                 self.state
-                    .begin_busy(format!("{verb} LaunchAgent {label}…"));
+                    .begin_busy(self.state.locale.fmt_busy_toggle_agent(enable, &label));
                 workers::spawn_toggle_launch_agent(home, label, plist_path, enable, tx);
             }
         }
@@ -1825,4 +1823,56 @@ pub fn register_key_bindings(cx: &mut App) {
         gpui::KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         gpui::KeyBinding::new("escape", CancelActive, Some("CleanUpApp")),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_menus_structure_and_checkmarks() {
+        for &loc in Locale::ALL {
+            let trash_menus = build_menus(loc, ExecutionMode::Trash);
+            assert_eq!(trash_menus.len(), 6, "expected 6 top-level menus for {loc:?}");
+
+            // File menu delete-mode checkmarks flip accurately with ExecutionMode.
+            let file_items = &trash_menus[1].items;
+            let trash_label = match &file_items[4] {
+                MenuItem::Action { name, .. } => name.as_ref(),
+                _ => panic!("expected trash mode action"),
+            };
+            let perm_label = match &file_items[5] {
+                MenuItem::Action { name, .. } => name.as_ref(),
+                _ => panic!("expected permanent mode action"),
+            };
+            assert!(trash_label.starts_with("✓ "));
+            assert!(!perm_label.starts_with("✓ "));
+
+            let perm_menus = build_menus(loc, ExecutionMode::Permanent);
+            let perm_file_items = &perm_menus[1].items;
+            let trash_label2 = match &perm_file_items[4] {
+                MenuItem::Action { name, .. } => name.as_ref(),
+                _ => panic!("expected trash mode action"),
+            };
+            let perm_label2 = match &perm_file_items[5] {
+                MenuItem::Action { name, .. } => name.as_ref(),
+                _ => panic!("expected permanent mode action"),
+            };
+            assert!(!trash_label2.starts_with("✓ "));
+            assert!(perm_label2.starts_with("✓ "));
+
+            // Language submenu has 5 entries with exactly one checked matching `loc`.
+            let lang_menu = match &trash_menus[0].items[2] {
+                MenuItem::Submenu(m) => m,
+                _ => panic!("expected Language submenu"),
+            };
+            assert_eq!(lang_menu.items.len(), 5);
+            let checked_count = lang_menu
+                .items
+                .iter()
+                .filter(|item| matches!(item, MenuItem::Action { name, .. } if name.starts_with("✓ ")))
+                .count();
+            assert_eq!(checked_count, 1);
+        }
+    }
 }

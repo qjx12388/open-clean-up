@@ -237,11 +237,11 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
             let a = &state.installed_apps[idx];
             let selected = state.selected_app == Some(idx);
             let badge = if a.is_system_or_restricted {
-                theme::pill_badge("SYS", c(TEXT_MUTED), ca(0x64748b2b))
+                theme::pill_badge(t.apps_badge_sys, c(TEXT_MUTED), ca(0x64748b2b))
             } else if a.is_running {
-                theme::pill_badge("RUN", c(TIER_MOD), ca(TIER_MOD_SOFT))
+                theme::pill_badge(t.apps_badge_run, c(TIER_MOD), ca(TIER_MOD_SOFT))
             } else {
-                theme::pill_badge("APP", c(TIER_SAFE), ca(TIER_SAFE_SOFT))
+                theme::pill_badge(t.apps_badge_app, c(TIER_SAFE), ca(TIER_SAFE_SOFT))
             };
 
             scroll = scroll.child(

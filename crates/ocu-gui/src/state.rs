@@ -317,6 +317,7 @@ pub struct GuiState {
     pub selected_app: Option<usize>,
     pub active_footprint: Option<AppFootprint>,
     pub footprint_loading: bool,
+    pub footprint_owns_busy: bool,
     pub orphans: Vec<OrphanEntry>,
     pub orphan_selected: FxHashSet<usize>,
 
@@ -403,6 +404,7 @@ impl GuiState {
             selected_app: None,
             active_footprint: None,
             footprint_loading: false,
+            footprint_owns_busy: false,
             orphans: Vec::new(),
             orphan_selected: FxHashSet::default(),
 
@@ -441,6 +443,15 @@ impl GuiState {
         self.busy_label = label.into();
         self.last_progress = None;
         self.error_banner = None;
+        self.footprint_owns_busy = false;
+    }
+
+    /// Mark an application footprint scan as owning the active `busy` indicator
+    /// independently of localized `busy_label` text.
+    pub fn begin_footprint_busy(&mut self, label: impl Into<String>) {
+        self.begin_busy(label);
+        self.footprint_loading = true;
+        self.footprint_owns_busy = true;
     }
 
     /// Update the active display language in memory (caller persists to `config.toml` and rebuilds menus).
@@ -464,6 +475,7 @@ impl GuiState {
     pub fn cancel_busy(&mut self) {
         self.smart_care_pending = 0;
         self.footprint_loading = false;
+        self.footprint_owns_busy = false;
         self.finish_busy();
     }
 
@@ -1228,16 +1240,11 @@ impl GuiState {
             .take(MAX_CONFIRM_PREVIEW_PATHS)
             .filter_map(|&idx| self.orphans.get(idx).map(|o| o.path.clone()))
             .collect();
-        let summary = format!(
-            "Remove {} orphaned leftover item(s) [RISKY] totaling {}.",
-            selected.len(),
-            format_bytes(total_alloc_bytes)
-        );
+        let summary = self
+            .locale
+            .fmt_confirm_orphans_summary(selected.len(), &format_bytes(total_alloc_bytes));
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!(
-                "Clean Orphaned Leftovers ({})",
-                mode_display(self.delete_mode)
-            ),
+            title: self.locale.fmt_confirm_orphans_title(self.delete_mode),
             summary,
             mode: self.delete_mode,
             item_count: selected.len(),
@@ -1265,14 +1272,14 @@ impl GuiState {
         };
         let full_path = tree.full_path(node_id);
         let alloc_bytes = node.alloc_bytes;
-        let summary = format!(
-            "Remove directory {} ({}, {} files) via SafetyGate.",
-            display_path(&full_path, Some(&self.home)),
-            format_bytes(alloc_bytes),
-            node.file_count
+        let disp = display_path(&full_path, Some(&self.home));
+        let summary = self.locale.fmt_confirm_space_summary(
+            &disp,
+            &format_bytes(alloc_bytes),
+            node.file_count,
         );
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!("Space Lens Remove ({})", mode_display(self.delete_mode)),
+            title: self.locale.fmt_confirm_space_title(self.delete_mode),
             summary,
             mode: self.delete_mode,
             item_count: 1,
@@ -1298,13 +1305,11 @@ impl GuiState {
             .take(MAX_CONFIRM_PREVIEW_PATHS)
             .filter_map(|&idx| self.large_files.get(idx).map(|f| f.path.clone()))
             .collect();
-        let summary = format!(
-            "Remove {} selected file(s) totaling {} via SafetyGate.",
-            selected.len(),
-            format_bytes(total_alloc_bytes)
-        );
+        let summary = self
+            .locale
+            .fmt_confirm_large_summary(selected.len(), &format_bytes(total_alloc_bytes));
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!("Remove Large Files ({})", mode_display(self.delete_mode)),
+            title: self.locale.fmt_confirm_large_title(self.delete_mode),
             summary,
             mode: self.delete_mode,
             item_count: selected.len(),
@@ -1349,13 +1354,11 @@ impl GuiState {
             .take(MAX_CONFIRM_PREVIEW_PATHS)
             .filter_map(|&(g, f)| report.groups.get(g)?.files.get(f).map(|d| d.path.clone()))
             .collect();
-        let summary = format!(
-            "Remove {} duplicate copy/copies (~{} reclaimable; at least 1 copy kept per group).",
-            pairs.len(),
-            format_bytes(total_alloc_bytes)
-        );
+        let summary = self
+            .locale
+            .fmt_confirm_dupes_summary(pairs.len(), &format_bytes(total_alloc_bytes));
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!("Remove Duplicates ({})", mode_display(self.delete_mode)),
+            title: self.locale.fmt_confirm_dupes_title(self.delete_mode),
             summary,
             mode: self.delete_mode,
             item_count: pairs.len(),
@@ -1389,11 +1392,9 @@ impl GuiState {
             Vec::new()
         };
         let item_count = summary_rec.restorable_count as usize;
-        let summary = format!(
-            "Restore {item_count} trashed item(s) from {tx_id} back to their original paths using RENAME_EXCL (refuses to overwrite existing files)."
-        );
+        let summary = self.locale.fmt_confirm_restore_summary(item_count, &tx_id);
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!("Restore Transaction {tx_id}"),
+            title: self.locale.fmt_confirm_restore_title(&tx_id),
             summary,
             mode: ExecutionMode::Trash,
             item_count,
@@ -1410,14 +1411,10 @@ impl GuiState {
         &mut self,
         action: MaintenanceAction,
     ) -> Result<&PendingConfirmation, &'static str> {
-        let mut summary = format!("{} Command: `{}`", action.description(), action.preview_command());
-        if action.requires_root() && current_uid() != 0 {
-            summary.push_str(
-                " Note: this command may require administrator privileges if macOS denies non-root execution.",
-            );
-        }
+        let needs_admin = action.requires_root() && current_uid() != 0;
+        let summary = self.locale.fmt_confirm_maint_summary(action, needs_admin);
         self.confirm_modal = Some(PendingConfirmation {
-            title: "Run macOS Maintenance Action".to_string(),
+            title: self.locale.fmt_confirm_maint_title(),
             summary,
             mode: ExecutionMode::Trash,
             item_count: 1,
@@ -1555,7 +1552,7 @@ impl GuiState {
                     return None;
                 }
                 self.footprint_loading = false;
-                if !self.busy_label.is_empty() && self.busy_label.starts_with("Loading footprint") {
+                if self.footprint_owns_busy {
                     self.finish_busy();
                 }
                 let still_selected = self
@@ -1568,9 +1565,10 @@ impl GuiState {
                             let bytes = footprint.deletable_alloc_bytes;
                             let name = footprint.app.display_name.clone();
                             self.active_footprint = Some(footprint);
-                            self.status_message = format!(
-                                "Loaded footprint for {name}: {count} item(s), {} deletable.",
-                                format_bytes(bytes)
+                            self.status_message = self.locale.fmt_status_footprint_loaded(
+                                &name,
+                                count,
+                                &format_bytes(bytes),
                             );
                         }
                     }
@@ -1681,26 +1679,17 @@ impl GuiState {
                 self.finish_busy();
                 match result {
                     Ok(report) => {
-                        let mut parts = vec![format!(
-                            "{action_label} ({}) completed: {} reclaimed across {} item(s), {} error(s) [tx {}].",
-                            report.mode.as_str(),
-                            format_bytes(report.reclaimed_alloc_bytes),
+                        let is_dry_run = report.mode == ExecutionMode::DryRun;
+                        self.status_message = self.locale.fmt_status_execution_done(
+                            &action_label,
+                            report.mode,
+                            &format_bytes(report.reclaimed_alloc_bytes),
                             report.results.len(),
                             report.errors,
-                            report.tx_id
-                        )];
-                        if skipped_permanent_only > 0 {
-                            parts.push(format!(
-                                "Skipped {skipped_permanent_only} permanent-only item(s) in Trash mode."
-                            ));
-                        }
-                        if skipped_blocked > 0 {
-                            parts.push(format!(
-                                "{skipped_blocked} item(s) blocked by SafetyGate."
-                            ));
-                        }
-                        let is_dry_run = report.mode == ExecutionMode::DryRun;
-                        self.status_message = parts.join(" ");
+                            &report.tx_id,
+                            skipped_permanent_only,
+                            skipped_blocked,
+                        );
                         self.last_execution_report = Some(report);
 
                         if !is_dry_run {
@@ -1773,7 +1762,7 @@ impl GuiState {
                         self.selected_tx_records = records;
                         if !self.busy {
                             self.status_message =
-                                format!("Loaded {count} audit record(s) for {tx_id}.");
+                                self.locale.fmt_status_tx_records_loaded(count, &tx_id);
                         }
                     }
                     Err(err) => {
@@ -1787,10 +1776,12 @@ impl GuiState {
                 match res {
                     Ok(report) => {
                         let dry = report.dry_run;
-                        let prefix = if dry { "Dry-run restore" } else { "Restore" };
-                        self.status_message = format!(
-                            "{prefix} {} finished: {} restored, {} skipped, {} failed.",
-                            report.tx_id, report.restored, report.skipped, report.failed
+                        self.status_message = self.locale.fmt_status_restore_done(
+                            dry,
+                            &report.tx_id,
+                            report.restored,
+                            report.skipped,
+                            report.failed,
                         );
                         self.last_restore_report = Some(report);
                         if !dry {
@@ -1868,11 +1859,8 @@ impl GuiState {
                     Ok(result) => {
                         let applied = result.applied;
                         if result.success {
-                            self.status_message = if applied {
-                                format!("Maintenance succeeded: `{}`.", result.command)
-                            } else {
-                                format!("Maintenance preview: `{}`.", result.command)
-                            };
+                            self.status_message =
+                                self.locale.fmt_status_maintenance_done(applied, &result.command);
                         } else {
                             self.set_error(format!(
                                 "Maintenance command failed (`{}`): {}",
@@ -1917,6 +1905,7 @@ impl GuiState {
 
     fn finish_busy(&mut self) {
         self.busy = false;
+        self.footprint_owns_busy = false;
         self.busy_label.clear();
         self.last_progress = None;
     }
@@ -1933,14 +1922,6 @@ fn is_cancelled_error(err: &str) -> bool {
 
 fn is_shared_clone(file: &DuplicateFile) -> bool {
     (file.ext_flags & EF_MAY_SHARE_BLOCKS) != 0 && file.clone_id != 0
-}
-
-const fn mode_display(mode: ExecutionMode) -> &'static str {
-    match mode {
-        ExecutionMode::DryRun => "Dry Run",
-        ExecutionMode::Trash => "Move to Trash",
-        ExecutionMode::Permanent => "Permanent Delete",
-    }
 }
 
 // =============================================================================
@@ -2704,5 +2685,159 @@ mod tests {
         state.cancel_busy();
         assert!(!state.busy);
         assert!(!state.footprint_loading);
+        assert!(!state.footprint_owns_busy);
+    }
+
+    #[test]
+    fn test_footprint_loaded_clears_busy_in_non_english_locale() {
+        let app_path = PathBuf::from("/Applications/Demo.app");
+        let app = InstalledApp {
+            name: "Demo".to_string(),
+            display_name: "Demo".to_string(),
+            bundle_id: "com.example.demo".to_string(),
+            version: Some("1.0".to_string()),
+            executable: None,
+            team_id: None,
+            path: app_path.clone(),
+            app_bytes: 1024,
+            is_system_or_restricted: false,
+            is_running: false,
+            helper_bundle_ids: Vec::new(),
+        };
+        let footprint = AppFootprint {
+            app: app.clone(),
+            items: Vec::new(),
+            total_alloc_bytes: 0,
+            deletable_alloc_bytes: 0,
+            shared_group_containers_kept: Vec::new(),
+        };
+
+        for loc in [Locale::ZhCn, Locale::Ja, Locale::Ko, Locale::Es] {
+            let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+            state.set_locale(loc);
+            state.installed_apps = vec![app.clone()];
+            state.selected_app = Some(0);
+            state.begin_footprint_busy(loc.fmt_status_loading_footprint(&app.display_name));
+            assert!(state.busy && state.footprint_loading && state.footprint_owns_busy);
+
+            state.apply_worker_message(WorkerMessage::FootprintLoaded {
+                app_path: app_path.clone(),
+                reset_only: false,
+                result: Ok(footprint.clone()),
+            });
+            assert!(!state.busy, "FootprintLoaded must clear busy for {loc:?}");
+            assert!(!state.footprint_loading);
+            assert!(!state.footprint_owns_busy);
+            assert!(state.active_footprint.is_some());
+        }
+
+        // A superseding foreground scan clears footprint_owns_busy so a stale FootprintLoaded
+        // cannot prematurely clear the superseding scan's busy state.
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.set_locale(Locale::ZhCn);
+        state.begin_footprint_busy("正在读取 Demo 的占用明细…");
+        state.begin_busy("正在分析 ~/Library/Caches…");
+        assert!(!state.footprint_owns_busy);
+        state.apply_worker_message(WorkerMessage::FootprintLoaded {
+            app_path,
+            reset_only: false,
+            result: Ok(footprint),
+        });
+        assert!(state.busy);
+        assert!(!state.footprint_loading);
+    }
+
+    #[test]
+    fn test_all_confirmation_modals_localize_in_non_english_locale() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.set_locale(Locale::ZhCn);
+
+        state.orphans.push(OrphanEntry {
+            path: PathBuf::from("/Users/test/Library/Caches/com.old.app"),
+            anchor_root: PathBuf::from("/Users/test/Library/Caches"),
+            rel_path: RelativeNoDotDot::new(Path::new("com.old.app")).unwrap(),
+            identifier: "com.old.app".to_string(),
+            location_kind: FootprintKind::Caches,
+            alloc_bytes: 4096,
+            logical_bytes: 4096,
+            file_count: 1,
+            tier: SafetyTier::Risky,
+            gate_deletable: true,
+            scan_entry: None,
+        });
+        state.orphan_selected.insert(0);
+        let m = state.stage_clean_orphans_confirmation().unwrap();
+        assert!(m.title.contains("残留"));
+        assert!(m.summary.contains("残留"));
+        state.cancel_confirmation();
+
+        state.disk_tree = Some(DiskTree {
+            root_path: PathBuf::from("/Users/test/Library/Caches"),
+            nodes: vec![
+                DirNode {
+                    id: 0,
+                    parent: None,
+                    name: "Caches".to_string(),
+                    alloc_bytes: 100,
+                    logical_bytes: 100,
+                    file_count: 1,
+                    dir_count: 1,
+                    children: vec![1],
+                },
+                DirNode {
+                    id: 1,
+                    parent: Some(0),
+                    name: "sub".to_string(),
+                    alloc_bytes: 100,
+                    logical_bytes: 100,
+                    file_count: 1,
+                    dir_count: 0,
+                    children: vec![],
+                },
+            ],
+            summary: ocu_core::scanner::SubtreeSummary::default(),
+            elapsed_ms: 1,
+        });
+        let m = state.stage_trash_space_lens_dir_confirmation(1).unwrap();
+        assert!(m.title.contains("空间透镜"));
+        state.cancel_confirmation();
+
+        state.large_files.push(FileCandidate {
+            path: PathBuf::from("/Users/test/Downloads/big.iso"),
+            alloc_bytes: 2048,
+            logical_bytes: 2048,
+            mtime_secs: 100,
+            real_dev: 1,
+            ino: 1,
+            nlink: 1,
+            ext_flags: 0,
+        });
+        state.large_selected.insert(0);
+        let m = state.stage_trash_large_files_confirmation().unwrap();
+        assert!(m.title.contains("大文件"));
+        state.cancel_confirmation();
+
+        state.transactions.push(TransactionSummary {
+            tx_id: "tx-1".to_string(),
+            ts_unix_secs: 1_700_000_000,
+            mode: "trash".to_string(),
+            item_count: 1,
+            succeeded: 1,
+            failed: 0,
+            restorable_count: 1,
+            reclaimed_alloc_bytes: 4096,
+        });
+        let m = state
+            .stage_restore_transaction_confirmation("tx-1".to_string())
+            .unwrap();
+        assert!(m.title.contains("恢复事务"));
+        state.cancel_confirmation();
+
+        let m = state
+            .stage_maintenance_confirmation(MaintenanceAction::FlushDns)
+            .unwrap();
+        assert!(m.title.contains("维护"));
+        assert!(m.summary.contains("DNS"));
+        state.cancel_confirmation();
     }
 }
