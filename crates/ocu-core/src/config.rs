@@ -47,6 +47,10 @@ pub struct AppConfig {
     /// Optional override for the append-only audit & restore journal directory.
     #[serde(default)]
     pub audit_dir: Option<PathBuf>,
+
+    /// Optional UI display language override (`"en"`, `"zh-CN"`, `"ja"`, `"ko"`, `"es"`).
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -57,6 +61,7 @@ impl Default for AppConfig {
             default_min_large_mb: DEFAULT_MIN_LARGE_MB,
             default_old_days: DEFAULT_OLD_DAYS,
             audit_dir: None,
+            language: None,
         }
     }
 }
@@ -187,5 +192,121 @@ impl AppConfig {
             .as_deref()
             .map(|p| expand_tilde_with_home(p, Some(home)))
             .unwrap_or_else(|| default_audit_dir(home))
+    }
+
+    /// Persist the UI display `language` code into the default `config.toml` while preserving
+    /// all existing configuration keys (including append-only `protect_paths`).
+    pub fn save_language_preference(language: &str) -> Result<(), CoreError> {
+        let Some(path) = config_path() else {
+            return Ok(());
+        };
+        Self::save_language_preference_to(&path, language)
+    }
+
+    /// Persist `language` into `path` via read-modify-validate-atomic-rename so existing keys
+    /// such as `protect_paths` and `exclude_rules` are never dropped or corrupted.
+    pub fn save_language_preference_to(path: &Path, language: &str) -> Result<(), CoreError> {
+        let trimmed = language.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Config(
+                "language preference must not be empty".to_string(),
+            ));
+        }
+
+        let mut table = match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str::<toml::Table>(&raw)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+            Err(err) => return Err(err.into()),
+        };
+
+        table.insert(
+            "language".to_string(),
+            toml::Value::String(trimmed.to_string()),
+        );
+
+        let serialized = toml::to_string_pretty(&table)
+            .map_err(|err| CoreError::Config(format!("failed to serialize config.toml: {err}")))?;
+
+        // Re-validate before writing so we never persist an unparseable config.
+        let _ = Self::parse_str(&serialized)?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp_path, serialized.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_language_deserializes_to_none() {
+        let cfg = AppConfig::parse_str("default_min_large_mb = 250\n").unwrap();
+        assert_eq!(cfg.language, None);
+        assert_eq!(cfg.default_min_large_mb, 250);
+    }
+
+    #[test]
+    fn save_language_creates_new_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open-clean-up").join("config.toml");
+        AppConfig::save_language_preference_to(&path, "ja").unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.language.as_deref(), Some("ja"));
+        assert!(loaded.protect_paths.is_empty());
+    }
+
+    #[test]
+    fn save_language_preserves_existing_keys_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let raw = r#"protect_paths = ["/Users/demo/Important", "/Volumes/Backup"]
+exclude_rules = ["brew-cache", "npm-cache"]
+default_min_large_mb = 250
+default_old_days = 120
+audit_dir = "/Users/demo/Audit"
+"#;
+        std::fs::write(&path, raw).unwrap();
+
+        AppConfig::save_language_preference_to(&path, "zh-CN").unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.language.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            loaded.protect_paths,
+            vec![
+                PathBuf::from("/Users/demo/Important"),
+                PathBuf::from("/Volumes/Backup")
+            ]
+        );
+        assert_eq!(loaded.exclude_rules, vec!["brew-cache", "npm-cache"]);
+        assert_eq!(loaded.default_min_large_mb, 250);
+        assert_eq!(loaded.default_old_days, 120);
+        assert_eq!(loaded.audit_dir, Some(PathBuf::from("/Users/demo/Audit")));
+    }
+
+    #[test]
+    fn save_language_rejects_empty_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(AppConfig::save_language_preference_to(&path, "   ").is_err());
+        assert!(!path.exists());
     }
 }
