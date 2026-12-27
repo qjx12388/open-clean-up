@@ -5,7 +5,9 @@ use gpui::{
     WindowOptions, point, prelude::*, px, size,
 };
 use ocu_core::config::{AppConfig, config_path};
-use ocu_gui::app::{CleanUpApp, Quit, register_key_bindings};
+use ocu_gui::app::{
+    CleanUpApp, MinimizeWindow, Quit, ToggleFullScreen, ZoomWindow, register_key_bindings,
+};
 use ocu_gui::workers::init_live_safety_gate;
 use std::process::ExitCode;
 use tracing::Level;
@@ -66,14 +68,25 @@ fn main() -> ExitCode {
     Application::new().run(move |cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         register_key_bindings(cx);
-        cx.set_menus(vec![Menu {
-            name: "Open Clean Up".into(),
-            items: vec![
-                MenuItem::os_submenu("Services", SystemMenuType::Services),
-                MenuItem::separator(),
-                MenuItem::action("Quit Open Clean Up", Quit),
-            ],
-        }]);
+        cx.set_menus(vec![
+            Menu {
+                name: "Open Clean Up".into(),
+                items: vec![
+                    MenuItem::os_submenu("Services", SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Open Clean Up", Quit),
+                ],
+            },
+            Menu {
+                name: "Window".into(),
+                items: vec![
+                    MenuItem::action("Minimize", MinimizeWindow),
+                    MenuItem::action("Zoom", ZoomWindow),
+                    MenuItem::separator(),
+                    MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+                ],
+            },
+        ]);
 
         let bounds = Bounds::centered(None, size(px(1140.), px(740.)), cx);
         let options = WindowOptions {

@@ -16,7 +16,8 @@ use crate::views;
 use crate::workers::{self, WorkerMessage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gpui::{
-    App, Context, FocusHandle, KeyDownEvent, Render, Window, actions, div, prelude::*, px,
+    App, Context, FocusHandle, KeyDownEvent, MouseButton, Render, Window, actions, div,
+    prelude::*, px,
 };
 use ocu_core::config::AppConfig;
 use ocu_core::executor::ExecutionMode;
@@ -30,6 +31,9 @@ actions!(
     ocu_gui,
     [
         Quit,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
         Nav1,
         Nav2,
         Nav3,
@@ -848,6 +852,11 @@ impl CleanUpApp {
                     .flex()
                     .items_center()
                     .gap_2p5()
+                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        }
+                    })
                     .child(theme::smart_care_orb(
                         32.,
                         self.state.busy,
@@ -937,11 +946,11 @@ impl CleanUpApp {
                         .child(detail),
                 )
                 .child(
-                    theme::button("top-cancel", "Cancel", ButtonVariant::Secondary).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    theme::button("top-cancel", "Cancel", ButtonVariant::Secondary)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_active_operation(cx);
-                        }),
-                    ),
+                        })),
                 )
                 .into_any_element()
         } else {
@@ -958,6 +967,11 @@ impl CleanUpApp {
             .items_center()
             .justify_between()
             .gap_4()
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    window.titlebar_double_click();
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -1241,6 +1255,15 @@ impl Render for CleanUpApp {
             .on_action(cx.listener(|_, _: &Quit, _, cx: &mut Context<Self>| {
                 cx.quit();
             }))
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &ZoomWindow, window, _| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| {
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|this, _: &Nav1, window, cx| {
                 this.navigate(NavSection::SmartCare, window, cx);
             }))
@@ -1340,10 +1363,12 @@ impl Render for CleanUpApp {
     }
 }
 
-/// Bind native macOS keyboard shortcuts (`⌘1`–`⌘7`, `⌘R`, `Esc`, `⌘Q`) on the GPUI `App`.
+/// Bind native macOS keyboard shortcuts (`⌘1`–`⌘7`, `⌘R`, `Esc`, `⌘M`, `⌃⌘F`, `⌘Q`) on the GPUI `App`.
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new("cmd-q", Quit, None),
+        gpui::KeyBinding::new("cmd-m", MinimizeWindow, None),
+        gpui::KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         gpui::KeyBinding::new("cmd-1", Nav1, Some("CleanUpApp")),
         gpui::KeyBinding::new("cmd-2", Nav2, Some("CleanUpApp")),
         gpui::KeyBinding::new("cmd-3", Nav3, Some("CleanUpApp")),
