@@ -10,6 +10,8 @@
     <string>io.github.qjx12388.open-clean-up</string>
     <key>CFBundleExecutable</key>
     <string>open-clean-up-gui</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
