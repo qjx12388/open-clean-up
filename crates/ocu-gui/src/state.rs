@@ -1444,7 +1444,8 @@ impl GuiState {
                 None
             }
             WorkerMessage::TransactionsLoaded(res) => {
-                self.finish_busy();
+                // Lightweight read-only load runs concurrently without `begin_busy()`;
+                // do not clear an active foreground scan's busy/progress state.
                 match res {
                     Ok(list) => {
                         let count = list.len();
@@ -1455,8 +1456,10 @@ impl GuiState {
                             self.selected_tx = None;
                             self.selected_tx_records.clear();
                         }
-                        self.status_message =
-                            format!("Loaded {count} audit transaction(s).");
+                        if !self.busy {
+                            self.status_message =
+                                format!("Loaded {count} audit transaction(s).");
+                        }
                     }
                     Err(err) => {
                         self.set_error(format!("Failed to load transactions: {err}"));
@@ -1465,14 +1468,17 @@ impl GuiState {
                 None
             }
             WorkerMessage::TxRecordsLoaded { tx_id, result } => {
-                self.finish_busy();
+                // Lightweight read-only load runs concurrently without `begin_busy()`;
+                // do not clear an active foreground scan's busy/progress state.
                 match result {
                     Ok(records) => {
                         let count = records.len();
                         self.selected_tx = Some(tx_id.clone());
                         self.selected_tx_records = records;
-                        self.status_message =
-                            format!("Loaded {count} audit record(s) for {tx_id}.");
+                        if !self.busy {
+                            self.status_message =
+                                format!("Loaded {count} audit record(s) for {tx_id}.");
+                        }
                     }
                     Err(err) => {
                         self.set_error(format!("Failed to read {tx_id}: {err}"));
@@ -1502,15 +1508,18 @@ impl GuiState {
                 None
             }
             WorkerMessage::DoctorDone(res) => {
-                self.finish_busy();
+                // Read-only doctor probe runs concurrently without `begin_busy()`;
+                // do not clear an active foreground scan's busy/progress state.
                 match res {
                     Ok(report) => {
                         let snaps = report.local_snapshots.len();
                         let fda = if report.fda_granted { "granted" } else { "not granted" };
-                        self.status_message = format!(
-                            "Doctor complete: macOS {} ({}), FDA {fda}, {snaps} local snapshot(s).",
-                            report.macos_version, report.arch
-                        );
+                        if !self.busy {
+                            self.status_message = format!(
+                                "Doctor complete: macOS {} ({}), FDA {fda}, {snaps} local snapshot(s).",
+                                report.macos_version, report.arch
+                            );
+                        }
                         self.doctor_report = Some(report);
                     }
                     Err(err) => {
@@ -1928,5 +1937,74 @@ mod tests {
         assert_eq!(format_timestamp(1), "1970-01-01 00:00:01 UTC");
         // 2024-02-29 12:34:56 UTC = 1709210096
         assert_eq!(format_timestamp(1_709_210_096), "2024-02-29 12:34:56 UTC");
+    }
+
+    #[test]
+    fn test_background_doctor_and_transactions_preserve_active_busy_scan() {
+        use ocu_core::maintenance::MacOsCapsReport;
+
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.begin_busy("Scanning caches…");
+        state.apply_worker_message(WorkerMessage::Progress(ScanProgress {
+            entries_scanned: 123,
+            alloc_bytes: 4096,
+            ..Default::default()
+        }));
+        assert!(state.busy);
+        assert_eq!(state.busy_label, "Scanning caches…");
+        assert!(state.last_progress.is_some());
+
+        // Concurrent TransactionsLoaded must NOT clear busy/progress state.
+        state.apply_worker_message(WorkerMessage::TransactionsLoaded(Ok(Vec::new())));
+        assert!(state.busy);
+        assert_eq!(state.busy_label, "Scanning caches…");
+        assert!(state.last_progress.is_some());
+
+        // Concurrent TxRecordsLoaded must NOT clear busy/progress state.
+        state.apply_worker_message(WorkerMessage::TxRecordsLoaded {
+            tx_id: "tx-1".to_string(),
+            result: Ok(Vec::new()),
+        });
+        assert!(state.busy);
+        assert_eq!(state.busy_label, "Scanning caches…");
+        assert!(state.last_progress.is_some());
+
+        // Concurrent DoctorDone must NOT clear busy/progress state.
+        state.apply_worker_message(WorkerMessage::DoctorDone(Ok(DoctorReport {
+            macos_version: "15.0".to_string(),
+            arch: "aarch64".to_string(),
+            sip_enabled: Some(true),
+            fda_granted: false,
+            nofile_limit: Some(4096),
+            p_cores: 8,
+            caps: MacOsCapsReport {
+                resolve_beneath: true,
+                nofollow_any: true,
+                at_realdev: true,
+                at_symlink_nofollow_any: true,
+                at_resolve_beneath: true,
+                at_nodeletebusy: true,
+                at_unique: true,
+            },
+            ssv_real_dev: Some(1),
+            data_real_dev: Some(2),
+            local_snapshots: Vec::new(),
+            strict_free_bytes: Some(1024),
+            important_available_bytes: Some(2048),
+            config_path: None,
+            config_ok: true,
+            config_error: None,
+            audit_dir: PathBuf::from("/Users/test/audit"),
+        })));
+        assert!(state.busy);
+        assert_eq!(state.busy_label, "Scanning caches…");
+        assert!(state.last_progress.is_some());
+        assert!(state.doctor_report.is_some());
+
+        // SmartScanDone DOES finish the active scan.
+        state.apply_worker_message(WorkerMessage::SmartScanDone(Ok(ScanReport::default())));
+        assert!(!state.busy);
+        assert!(state.busy_label.is_empty());
+        assert!(state.last_progress.is_none());
     }
 }
