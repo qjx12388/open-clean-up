@@ -409,7 +409,8 @@ mod tests {
         // Symlink escape is rejected.
         assert!(openat_dir_beneath(root_fd.as_fd(), Path::new("escape_link")).is_err());
 
-        // Direct raw kernel check that O_RESOLVE_BENEATH rejects `..` with ENOTCAPABLE when supported.
+        // Direct raw kernel check that O_RESOLVE_BENEATH rejects `..` when supported.
+        // macOS 15 Sequoia returns `EACCES` (13), while macOS 26+/27 returns `ENOTCAPABLE` (107).
         if MacOsCaps::detect().resolve_beneath {
             // SAFETY: raw syscall probe on our tempdir fd.
             let fd = unsafe {
@@ -421,7 +422,10 @@ mod tests {
             };
             assert!(fd < 0, "kernel O_RESOLVE_BENEATH must reject ..");
             let errno = std::io::Error::last_os_error().raw_os_error();
-            assert_eq!(errno, Some(107), "expected ENOTCAPABLE (107), got {errno:?}");
+            assert!(
+                matches!(errno, Some(107) | Some(libc::EACCES)),
+                "expected ENOTCAPABLE (107) or EACCES (13), got {errno:?}"
+            );
         }
     }
 
