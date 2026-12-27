@@ -7,11 +7,14 @@ use ocu_core::audit::{AuditLog, AuditRecord, TransactionSummary};
 use ocu_core::config::AppConfig;
 use ocu_core::dupes::{DuplicateFile, DuplicateGroup, DuplicateReport};
 use ocu_core::executor::ExecutionMode;
-use ocu_core::maintenance::MaintenanceAction;
+use ocu_core::maintenance::{
+    DoctorReport, LaunchAgentItem, LaunchAgentScope, MaintenanceAction,
+};
 use ocu_core::rules::{RuleCategory, ScanCandidate, ScanReport};
 use ocu_core::scanner::SubtreeSummary;
 use ocu_gui::state::{
-    AppsSubTab, GuiAction, GuiState, NavSection, RefreshHint, SmartCategoryFilter,
+    AppsFilter, AppsSubTab, ClutterSubTab, GuiAction, GuiState, LargeSortOrder, NavSection,
+    RefreshHint, SmartCategoryFilter, SpaceViewMode,
 };
 use ocu_gui::workers::{
     WorkerMessage, spawn_execute_explicit_paths, spawn_execute_smart_cleanup,
@@ -95,13 +98,23 @@ fn mock_cand(
 }
 
 #[test]
-fn test_all_six_views_state_filters_and_confirmation_safety() {
+fn test_all_seven_modules_state_filters_and_confirmation_safety() {
     let mut state = GuiState::new(PathBuf::from("/tmp/demo"), AppConfig::default());
+    assert_eq!(state.active_section, NavSection::SmartCare, "must land on SmartCare");
     assert_eq!(state.delete_mode, ExecutionMode::Trash, "default MUST be Trash");
     assert_eq!(state.smart_max_tier, SafetyTier::Safe, "default max tier MUST be Safe");
+    assert_eq!(state.apps_filter, AppsFilter::All);
+    assert_eq!(state.clutter_sub_tab, ClutterSubTab::LargeFiles);
+    assert_eq!(state.large_sort, LargeSortOrder::LargestFirst);
+    assert_eq!(state.space_view_mode, SpaceViewMode::Split);
     assert!(state.confirm_modal.is_none());
 
-    // 1. Smart Cleanup: filtering, tier clamping, permanent_only skip in Trash mode
+    // 1. Smart Care coordinated scan countdown & cancel_busy
+    state.begin_smart_care(4);
+    assert!(state.busy);
+    assert_eq!(state.smart_care_pending, 4);
+    assert!(!state.smart_care_has_run);
+
     let report = ScanReport {
         candidates: vec![
             mock_cand("c-safe", RuleCategory::Developer, SafetyTier::Safe, "a", 1000, false, 1),
@@ -113,6 +126,17 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
         ..ScanReport::default()
     };
     state.apply_worker_message(WorkerMessage::SmartScanDone(Ok(report)));
+    assert!(state.busy, "Smart Care remains busy until all 4 sub-tasks complete");
+    assert_eq!(state.smart_care_pending, 3);
+
+    // Verify category summaries within Safe tier
+    let summaries = state.smart_category_summaries();
+    assert_eq!(summaries[0], (SmartCategoryFilter::SystemUserJunk, 1, 2000));
+    assert_eq!(summaries[1], (SmartCategoryFilter::Developer, 1, 1000));
+    assert_eq!(summaries[2], (SmartCategoryFilter::Browsers, 0, 0));
+    assert_eq!(summaries[3], (SmartCategoryFilter::Trash, 0, 0));
+
+    // 2. Cleanup: filtering, tier clamping, permanent_only skip in Trash mode
     assert_eq!(state.filtered_smart_candidate_indices(), vec![0, 1]);
 
     state.set_smart_category(SmartCategoryFilter::Developer);
@@ -146,8 +170,8 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
     state.set_smart_max_tier(SafetyTier::Safe);
     assert!(!state.smart_selected.contains(&2));
 
-    // 2. Apps & Orphans
-    state.active_section = NavSection::AppsOrphans;
+    // 3. Applications & Orphans (including AppsFilter)
+    state.active_section = NavSection::Applications;
     state.apps_sub_tab = AppsSubTab::InstalledApps;
     let app = InstalledApp {
         name: "DemoApp".to_string(),
@@ -160,7 +184,7 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
         path: PathBuf::from("/Applications/DemoApp.app"),
         app_bytes: 5000,
         is_system_or_restricted: false,
-        is_running: false,
+        is_running: true,
     };
     let sys_app = InstalledApp {
         name: "Safari".to_string(),
@@ -168,6 +192,7 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
         bundle_id: "com.apple.Safari".to_string(),
         path: PathBuf::from("/System/Applications/Safari.app"),
         is_system_or_restricted: true,
+        is_running: false,
         ..app.clone()
     };
     let orphan_ok = OrphanEntry {
@@ -192,8 +217,20 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
         vec![app.clone(), sys_app],
         vec![orphan_ok, orphan_ro],
     ))));
+    assert_eq!(state.smart_care_pending, 2);
+
+    state.apps_filter = AppsFilter::Running;
+    assert_eq!(state.filtered_app_indices(), vec![0]);
+    state.apps_filter = AppsFilter::System;
+    assert_eq!(state.filtered_app_indices(), vec![1]);
+    state.apps_filter = AppsFilter::User;
+    assert_eq!(state.filtered_app_indices(), vec![0]);
+    state.apps_filter = AppsFilter::All;
+
     state.app_search = "demo".to_string();
     assert_eq!(state.filtered_app_indices(), vec![0]);
+    state.installed_apps[0].is_running = false;
+
     state.selected_app = Some(1);
     assert!(state.stage_uninstall_app_confirmation(false).is_err(), "system app blocked");
     state.selected_app = Some(0);
@@ -252,7 +289,106 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
     assert!(state.stage_clean_orphans_confirmation().is_ok());
     state.cancel_confirmation();
 
-    // 3. Space Lens navigation & root guard
+    // 4. Performance: LaunchAgents toggle guards & Smart Care completion
+    let agents = vec![
+        LaunchAgentItem {
+            label: "com.example.helper".to_string(),
+            program: Some("/Applications/Helper.app/Contents/MacOS/Helper".to_string()),
+            plist_path: PathBuf::from("/tmp/demo/Library/LaunchAgents/com.example.helper.plist"),
+            scope: LaunchAgentScope::User,
+            run_at_load: true,
+            keep_alive: false,
+            disabled: false,
+            is_apple: false,
+        },
+        LaunchAgentItem {
+            label: "com.apple.systemagent".to_string(),
+            program: Some("/usr/libexec/systemagent".to_string()),
+            plist_path: PathBuf::from("/tmp/demo/Library/LaunchAgents/com.apple.systemagent.plist"),
+            scope: LaunchAgentScope::User,
+            run_at_load: true,
+            keep_alive: false,
+            disabled: false,
+            is_apple: true,
+        },
+        LaunchAgentItem {
+            label: "com.vendor.global".to_string(),
+            program: Some("/Library/Application Support/Vendor/daemon".to_string()),
+            plist_path: PathBuf::from("/Library/LaunchAgents/com.vendor.global.plist"),
+            scope: LaunchAgentScope::Global,
+            run_at_load: true,
+            keep_alive: false,
+            disabled: false,
+            is_apple: false,
+        },
+    ];
+    state.apply_worker_message(WorkerMessage::LaunchAgentsLoaded(Ok(agents)));
+    assert_eq!(state.smart_care_pending, 1);
+
+    assert!(
+        state.stage_toggle_launch_agent_confirmation(1).is_err(),
+        "Apple LaunchAgent must be refused"
+    );
+    assert!(
+        state.stage_toggle_launch_agent_confirmation(2).is_err(),
+        "Global LaunchAgent must be refused"
+    );
+    let la_modal = state.stage_toggle_launch_agent_confirmation(0).unwrap();
+    assert_eq!(la_modal.mode_badge(), "LAUNCH AGENT");
+    assert_eq!(
+        la_modal.action,
+        GuiAction::ToggleLaunchAgent {
+            label: "com.example.helper".to_string(),
+            plist_path: PathBuf::from("/tmp/demo/Library/LaunchAgents/com.example.helper.plist"),
+            enable: false,
+        }
+    );
+    state.cancel_confirmation();
+
+    // Complete final Smart Care task via DoctorDone and verify disk_usage_stats()
+    let doc = DoctorReport {
+        macos_version: "27.3.1".to_string(),
+        arch: "aarch64".to_string(),
+        sip_enabled: Some(true),
+        fda_granted: false,
+        nofile_limit: Some(4096),
+        p_cores: 8,
+        caps: ocu_core::maintenance::MacOsCapsReport {
+            resolve_beneath: true,
+            nofollow_any: true,
+            at_realdev: true,
+            at_symlink_nofollow_any: true,
+            at_resolve_beneath: true,
+            at_nodeletebusy: true,
+            at_unique: true,
+        },
+        ssv_real_dev: Some(0x100000d),
+        data_real_dev: Some(0x100000e),
+        local_snapshots: vec![],
+        strict_free_bytes: Some(400),
+        total_disk_bytes: Some(1000),
+        important_available_bytes: Some(500),
+        config_path: None,
+        config_ok: true,
+        config_error: None,
+        audit_dir: PathBuf::from("/tmp/demo/.audit"),
+    };
+    state.apply_worker_message(WorkerMessage::DoctorDone(Ok(doc)));
+    assert_eq!(state.smart_care_pending, 0);
+    assert!(state.smart_care_has_run);
+    assert!(!state.busy);
+
+    let (used, free, total, ratio) = state.disk_usage_stats().unwrap();
+    assert_eq!((used, free, total), (600, 400, 1000));
+    assert!((ratio - 0.6).abs() < 1e-4);
+
+    // Verify cancel_busy resets smart_care_pending cleanly
+    state.begin_smart_care(3);
+    state.cancel_busy();
+    assert_eq!(state.smart_care_pending, 0);
+    assert!(!state.busy);
+
+    // 5. Space Lens navigation, SpaceViewMode & root guard
     let tree = DiskTree {
         root_path: PathBuf::from("/tmp/demo"),
         nodes: vec![
@@ -270,24 +406,41 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
     assert_eq!(state.space_breadcrumbs().len(), 2);
     assert!(state.navigate_space_up());
     assert_eq!(state.current_dir_id, 0);
+    state.space_view_mode = SpaceViewMode::Bubbles;
+    assert_eq!(state.space_view_mode, SpaceViewMode::Bubbles);
 
-    // 4. Large Files
-    state.apply_worker_message(WorkerMessage::LargeFilesDone(Ok(vec![FileCandidate {
-        path: PathBuf::from("/tmp/demo/huge.iso"),
-        alloc_bytes: 9999,
-        logical_bytes: 9999,
-        mtime_secs: 100,
-        real_dev: 1,
-        ino: 99,
-        nlink: 1,
-        ext_flags: 0,
-    }])));
-    state.toggle_large_file(0);
+    // 6. My Clutter: Large Files sorting + Duplicates strict >= 1 kept copy
+    state.apply_worker_message(WorkerMessage::LargeFilesDone(Ok(vec![
+        FileCandidate {
+            path: PathBuf::from("/tmp/demo/smaller-older.iso"),
+            alloc_bytes: 1000,
+            logical_bytes: 1000,
+            mtime_secs: 50,
+            real_dev: 1,
+            ino: 98,
+            nlink: 1,
+            ext_flags: 0,
+        },
+        FileCandidate {
+            path: PathBuf::from("/tmp/demo/huge-newer.iso"),
+            alloc_bytes: 9999,
+            logical_bytes: 9999,
+            mtime_secs: 500,
+            real_dev: 1,
+            ino: 99,
+            nlink: 1,
+            ext_flags: 0,
+        },
+    ])));
+    assert_eq!(state.sorted_large_file_indices(), vec![1, 0]);
+    state.large_sort = LargeSortOrder::OldestFirst;
+    assert_eq!(state.sorted_large_file_indices(), vec![0, 1]);
+
+    state.toggle_large_file(1);
     assert_eq!(state.selected_large_alloc_bytes(), 9999);
     assert!(state.stage_trash_large_files_confirmation().is_ok());
     state.cancel_confirmation();
 
-    // 5. Duplicates: strict >= 1 kept copy + keep-newest helper
     let mk_dup = |name: &str, ino: u64, mtime: i64| DuplicateFile {
         path: PathBuf::from(format!("/tmp/demo/{name}")),
         rel_path: RelativeNoDotDot::new(Path::new(name)).unwrap(),
@@ -320,7 +473,7 @@ fn test_all_six_views_state_filters_and_confirmation_safety() {
     assert!(state.stage_trash_duplicates_confirmation().is_ok());
     state.cancel_confirmation();
 
-    // 6. Restore & Maintenance confirmation
+    // 7. Restore & Maintenance confirmation
     state.apply_worker_message(WorkerMessage::TransactionsLoaded(Ok(vec![TransactionSummary {
         tx_id: "tx-1".to_string(),
         ts_unix_secs: 1_700_000_000,
@@ -423,7 +576,7 @@ fn test_isolated_sandbox_workers_execute_and_restore_rename_excl() {
         vec![(work_file.clone(), 4096)],
         "large-files".to_string(),
         "Remove Large Files".to_string(),
-        NavSection::LargeFiles,
+        NavSection::MyClutter,
         ExecutionMode::Permanent,
         Arc::new(AtomicBool::new(false)),
         tx2,

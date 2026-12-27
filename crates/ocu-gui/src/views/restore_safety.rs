@@ -1,22 +1,20 @@
-//! View 6: Audit & Restore (`RENAME_EXCL`), System Health Doctor, and Opt-in Maintenance.
+//! View 7: Restore & Safety — Audit Journal (`RENAME_EXCL`), APFS Disk Capacity bar, and Doctor.
 
 use crate::app::CleanUpApp;
 use crate::state::{display_path, format_bytes, format_plural, format_timestamp};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE, ButtonVariant,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT,
-    TIER_SAFE, TIER_SAFE_SOFT, c, ca,
+    GRAD_RESTORE_SAFETY, GRAD_SPACE_LENS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD,
+    TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT, TIER_SAFE, TIER_SAFE_SOFT, c, ca,
 };
 use gpui::{Context, div, prelude::*, px};
-use ocu_core::maintenance::MaintenanceAction;
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let audit_card = render_audit_restore_card(app, cx);
     let doctor_card = render_doctor_card(app, cx);
-    let maint_card = render_maintenance_card(app, cx);
 
     div()
-        .id("restore-doctor-scroll")
+        .id("restore-safety-scroll")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
@@ -24,13 +22,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .flex_col()
         .gap_3()
         .child(audit_card)
-        .child(
-            div()
-                .flex()
-                .gap_3()
-                .child(div().flex_1().min_w_0().child(doctor_card))
-                .child(div().w(px(330.)).flex_none().child(maint_card)),
-        )
+        .child(doctor_card)
 }
 
 fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
@@ -62,6 +54,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 )
                 .child(
                     div()
+                        .w_full()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
                         .child("Restores trashed items atomically via RENAME_EXCL (never overwrites existing files)."),
@@ -81,18 +74,30 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 )
                 .child(if can_restore {
                     let tx_id = selected_tx_id.clone().unwrap_or_default();
-                    theme::button("tx-restore", "Restore Transaction", ButtonVariant::Primary)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(err) = this
-                                .state
-                                .stage_restore_transaction_confirmation(tx_id.clone())
-                            {
-                                this.state.error_banner = Some(err.to_string());
-                            }
-                            cx.notify();
-                        }))
+                    theme::gradient_button(
+                        "tx-restore",
+                        "Restore Transaction",
+                        GRAD_RESTORE_SAFETY.0,
+                        GRAD_RESTORE_SAFETY.1,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this
+                            .state
+                            .stage_restore_transaction_confirmation(tx_id.clone())
+                        {
+                            this.state.error_banner = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }))
                 } else {
-                    theme::button("tx-restore", "Restore Transaction", ButtonVariant::Disabled)
+                    theme::gradient_button(
+                        "tx-restore",
+                        "Restore Transaction",
+                        GRAD_RESTORE_SAFETY.0,
+                        GRAD_RESTORE_SAFETY.1,
+                        false,
+                    )
                 }),
         );
 
@@ -123,9 +128,9 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                     })
                     .border_1()
                     .border_color(if is_sel {
-                        c(ACCENT_BLUE).opacity(0.65)
+                        c(GRAD_RESTORE_SAFETY.0).opacity(0.6)
                     } else {
-                        c(BORDER_SUBTLE)
+                        ca(BORDER_SUBTLE)
                     })
                     .hover(|s| s.bg(c(BG_CARD_HOVER)))
                     .cursor_pointer()
@@ -194,7 +199,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
         rows.into_any_element()
     };
 
-    let mut card = theme::card()
+    let mut card = theme::glass_card()
         .p_4()
         .flex()
         .flex_col()
@@ -208,7 +213,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
             .rounded_md()
             .bg(c(BG_INPUT))
             .border_1()
-            .border_color(c(BORDER_SUBTLE))
+            .border_color(ca(BORDER_SUBTLE))
             .flex()
             .flex_col()
             .gap_1()
@@ -231,6 +236,8 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(c(TEXT_SECONDARY))
                             .truncate()
@@ -272,26 +279,33 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
 
 fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
     let state = &app.state;
-    let mut card = theme::card().p_4().flex().flex_col().gap_2p5().child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(c(TEXT_PRIMARY))
-                    .child("System Health (Doctor)"),
-            )
-            .child(
-                theme::button("doc-run", "Re-run Doctor", ButtonVariant::Secondary).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.trigger_run_doctor(cx);
-                    }),
+    let disk_stats = state.disk_usage_stats();
+
+    let mut card = theme::glass_card()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child("System Health & APFS Storage"),
+                )
+                .child(
+                    theme::button("doc-run", "Re-run Doctor", ButtonVariant::Secondary).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_run_doctor(cx);
+                        }),
+                    ),
                 ),
-            ),
-    );
+        );
 
     if let Some(doc) = &state.doctor_report {
         let fda_badge = if doc.fda_granted {
@@ -305,52 +319,167 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
             None => theme::pill_badge("SIP ?", c(TEXT_MUTED), ca(0x64748b2b)),
         };
 
+        card = card.child(div().flex().items_center().gap_2().child(sip_badge).child(fda_badge));
+
+        // Segmented APFS Disk Capacity bar (`Used / Purgeable / Strict Free / Total`)
+        if let Some((used, strict_free, total, _)) = disk_stats {
+            let purgeable = doc
+                .important_available_bytes
+                .unwrap_or(strict_free)
+                .saturating_sub(strict_free);
+            let true_used = used.saturating_sub(purgeable);
+            let used_ratio = (true_used as f32 / total as f32).clamp(0.0, 1.0);
+            let purge_ratio = (purgeable as f32 / total as f32).clamp(0.0, 1.0 - used_ratio);
+            let free_ratio = (1.0 - used_ratio - purge_ratio).max(0.0);
+
+            card = card.child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(c(BG_INPUT))
+                    .border_1()
+                    .border_color(ca(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("APFS Disk Capacity"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(format!("{} total", format_bytes(total))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(12.))
+                            .rounded_full()
+                            .bg(c(BG_CARD_SELECTED))
+                            .border_1()
+                            .border_color(ca(BORDER_SUBTLE))
+                            .overflow_hidden()
+                            .flex()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(used_ratio))
+                                    .bg(theme::gradient_bg(90., GRAD_SPACE_LENS.0, ACCENT_BLUE)),
+                            )
+                            .when(purge_ratio > 0.002, |el| {
+                                el.child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(purge_ratio))
+                                        .bg(c(TIER_MOD)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(free_ratio))
+                                    .bg(c(TIER_SAFE).opacity(0.28)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_4()
+                            .child(legend_dot(
+                                c(GRAD_SPACE_LENS.0),
+                                format!("Used: {}", format_bytes(true_used)),
+                            ))
+                            .child(legend_dot(
+                                c(TIER_MOD),
+                                format!("Purgeable: {}", format_bytes(purgeable)),
+                            ))
+                            .child(legend_dot(
+                                c(TIER_SAFE),
+                                format!("Strict Free: {}", format_bytes(strict_free)),
+                            )),
+                    ),
+            );
+        }
+
         card = card
-            .child(div().flex().items_center().gap_2().child(sip_badge).child(fda_badge))
-            .child(kv_row("macOS", doc.macos_version.clone()))
-            .child(kv_row("Architecture", doc.arch.clone()))
-            .child(kv_row("P-Cores", doc.p_cores.to_string()))
-            .child(kv_row(
-                "RLIMIT_NOFILE",
-                doc.nofile_limit
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "unknown".to_string()),
-            ))
-            .child(kv_row(
-                "real_dev (SSV / Data)",
-                format!(
-                    "{} / {}",
-                    doc.ssv_real_dev
-                        .map(|d| format!("{d:#x}"))
-                        .unwrap_or_else(|| "—".to_string()),
-                    doc.data_real_dev
-                        .map(|d| format!("{d:#x}"))
-                        .unwrap_or_else(|| "—".to_string()),
-                ),
-            ))
-            .child(kv_row(
-                "Strict Free Space",
-                doc.strict_free_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "unknown".to_string()),
-            ))
-            .child(kv_row(
-                "Finder Available",
-                doc.important_available_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "unknown".to_string()),
-            ))
-            .child(kv_row(
-                "Local APFS Snapshots",
-                doc.local_snapshots.len().to_string(),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_6()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(kv_row("macOS", doc.macos_version.clone()))
+                            .child(kv_row("Architecture", doc.arch.clone()))
+                            .child(kv_row("P-Cores", doc.p_cores.to_string()))
+                            .child(kv_row(
+                                "RLIMIT_NOFILE",
+                                doc.nofile_limit
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(kv_row(
+                                "real_dev (SSV / Data)",
+                                format!(
+                                    "{} / {}",
+                                    doc.ssv_real_dev
+                                        .map(|d| format!("{d:#x}"))
+                                        .unwrap_or_else(|| "—".to_string()),
+                                    doc.data_real_dev
+                                        .map(|d| format!("{d:#x}"))
+                                        .unwrap_or_else(|| "—".to_string()),
+                                ),
+                            ))
+                            .child(kv_row(
+                                "Strict Free Space",
+                                doc.strict_free_bytes
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                            ))
+                            .child(kv_row(
+                                "Finder Available",
+                                doc.important_available_bytes
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                            ))
+                            .child(kv_row(
+                                "Local APFS Snapshots",
+                                doc.local_snapshots.len().to_string(),
+                            )),
+                    ),
+            )
             .child(
                 div()
                     .mt_1()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_SECONDARY))
-                    .child("Kernel Safety Capabilities"),
+                    .child("Darwin Kernel Safety Capabilities"),
             )
             .child(
                 div()
@@ -360,7 +489,10 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                     .child(cap_pill("O_RESOLVE_BENEATH", doc.caps.resolve_beneath))
                     .child(cap_pill("O_NOFOLLOW_ANY", doc.caps.nofollow_any))
                     .child(cap_pill("AT_REALDEV", doc.caps.at_realdev))
-                    .child(cap_pill("AT_SYMLINK_NOFOLLOW_ANY", doc.caps.at_symlink_nofollow_any))
+                    .child(cap_pill(
+                        "AT_SYMLINK_NOFOLLOW_ANY",
+                        doc.caps.at_symlink_nofollow_any,
+                    ))
                     .child(cap_pill("AT_RESOLVE_BENEATH", doc.caps.at_resolve_beneath))
                     .child(cap_pill("AT_NODELETEBUSY", doc.caps.at_nodeletebusy))
                     .child(cap_pill("AT_UNIQUE", doc.caps.at_unique)),
@@ -372,6 +504,8 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                 .p_2()
                 .rounded_md()
                 .bg(c(BG_INPUT))
+                .border_1()
+                .border_color(ca(BORDER_SUBTLE))
                 .flex()
                 .flex_col()
                 .gap_0p5();
@@ -398,6 +532,7 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
     } else {
         card = card.child(
             div()
+                .w_full()
                 .text_xs()
                 .text_color(c(TEXT_SECONDARY))
                 .child("Running strictly read-only macOS diagnostics…"),
@@ -407,88 +542,13 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
     card
 }
 
-fn render_maintenance_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
-    let busy = app.state.busy;
-    let actions = [
-        (
-            "maint-thin",
-            "Thin Local Snapshots",
-            MaintenanceAction::ThinSnapshots {
-                bytes: 10 * 1024 * 1024 * 1024,
-                urgency: 2,
-            },
-        ),
-        ("maint-dns", "Flush DNS Cache", MaintenanceAction::FlushDns),
-        ("maint-ql", "Reset QuickLook", MaintenanceAction::ResetQuickLook),
-    ];
-
-    let mut card = theme::card()
-        .p_4()
+fn legend_dot(color: gpui::Hsla, label: String) -> impl IntoElement {
+    div()
         .flex()
-        .flex_col()
-        .gap_2p5()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(c(TEXT_PRIMARY))
-                .child("Opt-in Maintenance"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(c(TEXT_MUTED))
-                .child("Modern macOS commands only (no RAM purge, periodic, or permission myths)."),
-        );
-
-    for (id, title, action) in actions {
-        let btn = if busy {
-            theme::button(id, "Run…", ButtonVariant::Disabled)
-        } else {
-            theme::button(id, "Run…", ButtonVariant::Secondary).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if let Err(err) = this.state.stage_maintenance_confirmation(action) {
-                        this.state.error_banner = Some(err.to_string());
-                    }
-                    cx.notify();
-                },
-            ))
-        };
-
-        card = card.child(
-            div()
-                .p_2p5()
-                .rounded_md()
-                .bg(c(BG_INPUT))
-                .border_1()
-                .border_color(c(BORDER_SUBTLE))
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(c(TEXT_PRIMARY))
-                                .child(title),
-                        )
-                        .child(btn),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(c(TEXT_MUTED))
-                        .child(action.preview_command()),
-                ),
-        );
-    }
-
-    card
+        .items_center()
+        .gap_1p5()
+        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(color))
+        .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(label))
 }
 
 fn cap_pill(name: &'static str, supported: bool) -> impl IntoElement {

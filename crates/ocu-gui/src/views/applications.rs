@@ -1,13 +1,13 @@
-//! View 2: Installed Applications (footprint, Uninstall/Reset) & Orphaned Leftovers.
+//! View 4: Applications (filter chips, search, full footprint, Uninstall/Reset) & Orphaned Leftovers.
 
 use crate::app::CleanUpApp;
 use crate::state::{
-    AppsSubTab, display_path, footprint_kind_label, format_bytes, format_plural,
+    AppsFilter, AppsSubTab, display_path, footprint_kind_label, format_bytes, format_plural,
 };
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE,
-    ButtonVariant, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY,
-    TIER_SAFE, TIER_SAFE_SOFT, c, ca,
+    ButtonVariant, GRAD_APPLICATIONS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD,
+    TIER_MOD_SOFT, TIER_RISKY, TIER_SAFE, TIER_SAFE_SOFT, c, ca,
 };
 use crate::workers;
 use gpui::{Context, div, prelude::*, px};
@@ -29,7 +29,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .items_center()
                 .bg(c(BG_INPUT))
                 .border_1()
-                .border_color(c(BORDER_SUBTLE))
+                .border_color(ca(BORDER_SUBTLE))
                 .rounded_md()
                 .p(px(2.))
                 .gap(px(2.))
@@ -56,16 +56,18 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     }),
                 )),
         )
-        .child(
-            if state.busy {
-                theme::button("apps-refreshing", "Refreshing…", ButtonVariant::Disabled)
-            } else {
-                theme::button("apps-refresh", "Refresh Apps & Orphans", ButtonVariant::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_load_apps_and_orphans(cx);
-                    }))
-            },
-        );
+        .child(if state.busy {
+            theme::button("apps-refreshing", "Refreshing…", ButtonVariant::Disabled)
+        } else {
+            theme::button(
+                "apps-refresh",
+                "Refresh Apps & Orphans",
+                ButtonVariant::Secondary,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.trigger_load_apps_and_orphans(cx);
+            }))
+        });
 
     let body = if is_apps {
         render_installed_apps(app, cx).into_any_element()
@@ -97,7 +99,11 @@ fn sub_tab_btn(
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .bg(if active { c(ACCENT_BLUE) } else { ca(0) })
+        .bg(if active {
+            theme::gradient_bg(120., GRAD_APPLICATIONS.0, GRAD_APPLICATIONS.1)
+        } else {
+            ca(0).into()
+        })
         .text_color(if active {
             gpui::white()
         } else {
@@ -119,6 +125,18 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
     let filtered = state.filtered_app_indices();
     let search_focused = app.app_search_focused;
 
+    let mut filter_row = div().flex().flex_wrap().items_center().gap_1p5();
+    for (i, &flt) in AppsFilter::ALL.iter().enumerate() {
+        filter_row = filter_row.child(
+            theme::filter_chip(("apps-flt", i), flt.label(), state.apps_filter == flt).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.state.apps_filter = flt;
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+
     let search_box = div()
         .flex()
         .items_center()
@@ -134,9 +152,9 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                 .bg(c(BG_INPUT))
                 .border_1()
                 .border_color(if search_focused {
-                    c(ACCENT_BLUE)
+                    c(GRAD_APPLICATIONS.0)
                 } else {
-                    c(BORDER_SUBTLE)
+                    ca(BORDER_SUBTLE)
                 })
                 .cursor_text()
                 .text_xs()
@@ -186,11 +204,17 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                 "No applications loaded yet",
                 "Click Refresh Apps & Orphans to index /Applications and ~/Applications.",
                 Some(
-                    theme::button("apps-empty-load", "Index Apps", ButtonVariant::Primary)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_load_apps_and_orphans(cx);
-                        }))
-                        .into_any_element(),
+                    theme::gradient_button(
+                        "apps-empty-load",
+                        "Index Apps",
+                        GRAD_APPLICATIONS.0,
+                        GRAD_APPLICATIONS.1,
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_load_apps_and_orphans(cx);
+                    }))
+                    .into_any_element(),
                 ),
             )
             .into_any_element()
@@ -198,7 +222,15 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
     } else if filtered.is_empty() {
         theme::empty_state(
             "No matching applications",
-            format!("No installed apps match \"{}\".", state.app_search),
+            if state.app_search.is_empty() {
+                format!("No applications match the \"{}\" filter.", state.apps_filter.label())
+            } else {
+                format!(
+                    "No installed apps match \"{}\" ({}).",
+                    state.app_search,
+                    state.apps_filter.label()
+                )
+            },
             None,
         )
         .into_any_element()
@@ -237,9 +269,9 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                     })
                     .border_1()
                     .border_color(if selected {
-                        c(ACCENT_BLUE).opacity(0.65)
+                        c(GRAD_APPLICATIONS.0).opacity(0.65)
                     } else {
-                        c(BORDER_SUBTLE)
+                        ca(BORDER_SUBTLE)
                     })
                     .hover(|s| s.bg(c(BG_CARD_HOVER)))
                     .cursor_pointer()
@@ -263,6 +295,7 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
+                                    .flex_1()
                                     .child(
                                         div()
                                             .text_xs()
@@ -313,12 +346,13 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                 .flex()
                 .flex_col()
                 .gap_2()
+                .child(filter_row)
                 .child(search_box)
                 .child(app_list),
         )
         .child(
             div()
-                .w(px(360.))
+                .w(px(368.))
                 .flex_none()
                 .min_h_0()
                 .flex()
@@ -346,7 +380,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
             .as_ref()
             .is_some_and(|fp| fp.app.path == selected_app.path);
 
-    let mut card = theme::card()
+    let mut card = theme::glass_card()
         .flex_1()
         .min_h_0()
         .p_4()
@@ -361,6 +395,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c(TEXT_PRIMARY))
@@ -418,7 +453,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .px_2p5()
                 .py_1p5()
                 .rounded_md()
-                .bg(ca(0xef444426))
+                .bg(ca(0xf43f5e24))
                 .text_xs()
                 .text_color(c(TIER_RISKY))
                 .child("System or SIP-restricted app — Uninstall & Reset are disabled."),
@@ -461,13 +496,21 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
         .as_ref()
         .filter(|fp| fp.app.path == selected_app.path)
     {
+        let max_item_bytes = fp
+            .items
+            .iter()
+            .map(|i| i.alloc_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
         card = card.child(
             div()
                 .p_2p5()
                 .rounded_md()
                 .bg(c(BG_INPUT))
                 .border_1()
-                .border_color(c(BORDER_SUBTLE))
+                .border_color(ca(BORDER_SUBTLE))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -500,6 +543,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
             .gap_1();
 
         for (i, item) in fp.items.iter().enumerate() {
+            let ratio = (item.alloc_bytes as f32 / max_item_bytes as f32).clamp(0.0, 1.0);
             list = list.child(
                 div()
                     .id(("fp-item", i))
@@ -508,45 +552,61 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                     .rounded_md()
                     .bg(c(BG_INPUT))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .min_w_0()
-                            .flex_1()
-                            .child(theme::tier_pill(item.tier))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
                                     .min_w_0()
+                                    .flex_1()
+                                    .child(theme::tier_pill(item.tier))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(c(TEXT_PRIMARY))
-                                            .truncate()
-                                            .child(footprint_kind_label(item.kind)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c(TEXT_MUTED))
-                                            .truncate()
-                                            .child(display_path(&item.path, Some(&state.home))),
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c(TEXT_PRIMARY))
+                                                    .truncate()
+                                                    .child(footprint_kind_label(item.kind)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c(TEXT_MUTED))
+                                                    .truncate()
+                                                    .child(display_path(
+                                                        &item.path,
+                                                        Some(&state.home),
+                                                    )),
+                                            ),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(format_bytes(item.alloc_bytes)),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(format_bytes(item.alloc_bytes)),
-                    ),
+                    .child(theme::gradient_bar(
+                        ratio,
+                        GRAD_APPLICATIONS.0,
+                        GRAD_APPLICATIONS.1,
+                        3.,
+                    )),
             );
         }
 
@@ -651,7 +711,11 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                     .rounded_md()
                     .bg(c(BG_CARD))
                     .border_1()
-                    .border_color(c(BORDER_SUBTLE))
+                    .border_color(if checked {
+                        c(ACCENT_BLUE).opacity(0.55)
+                    } else {
+                        ca(BORDER_SUBTLE)
+                    })
                     .hover(|s| s.bg(c(BG_CARD_HOVER)))
                     .when(orphan.gate_deletable, |el| {
                         el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
@@ -677,6 +741,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
+                                    .flex_1()
                                     .child(
                                         div()
                                             .text_xs()
@@ -764,11 +829,15 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                 .items_center()
                 .gap_2()
                 .child(
-                    theme::button("orphans-sel-all", "Select All Deletable", ButtonVariant::Secondary)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.select_all_deletable_orphans();
-                            cx.notify();
-                        })),
+                    theme::button(
+                        "orphans-sel-all",
+                        "Select All Deletable",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.select_all_deletable_orphans();
+                        cx.notify();
+                    })),
                 )
                 .child(
                     theme::button("orphans-clear", "Clear", ButtonVariant::Secondary).on_click(
@@ -782,7 +851,11 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                     div()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!("{} selected ({})", selected_indices.len(), format_bytes(selected_bytes))),
+                        .child(format!(
+                            "{} selected ({})",
+                            selected_indices.len(),
+                            format_bytes(selected_bytes)
+                        )),
                 ),
         )
         .child(clean_btn);

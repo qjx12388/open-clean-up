@@ -25,7 +25,8 @@ use ocu_core::config::AppConfig;
 use ocu_core::dupes::{DuplicateGroup, DuplicateReport, find_duplicates};
 use ocu_core::executor::{ExecutableTarget, ExecutionMode, ExecutionReport, execute_targets};
 use ocu_core::maintenance::{
-    DoctorReport, MaintenanceAction, MaintenanceResult, run_doctor, run_maintenance,
+    DoctorReport, LaunchAgentItem, MaintenanceAction, MaintenanceResult, list_launch_agents,
+    run_doctor, run_maintenance, toggle_user_launch_agent,
 };
 use ocu_core::rules::{
     RuleFilter, ScanCandidate, ScanReport, authorize_candidate, prepare_roots_for_candidates,
@@ -74,6 +75,12 @@ pub enum WorkerMessage {
     RestoreDone(Result<RestoreReport, String>),
     DoctorDone(Result<DoctorReport, String>),
     MaintenanceDone(Result<MaintenanceResult, String>),
+    LaunchAgentsLoaded(Result<Vec<LaunchAgentItem>, String>),
+    LaunchAgentToggled {
+        label: String,
+        enable: bool,
+        result: Result<String, String>,
+    },
 }
 
 /// Initialize the live-host [`SafetyGate`] wrapped in `Arc<RwLock<_>>` using `config`.
@@ -378,7 +385,7 @@ pub fn spawn_execute_smart_cleanup(
 
         let _ = tx.send(WorkerMessage::ExecutionDone {
             action_label: "Smart Cleanup".to_string(),
-            refresh_section: NavSection::SmartCleanup,
+            refresh_section: NavSection::Cleanup,
             skipped_permanent_only,
             skipped_blocked,
             result,
@@ -460,7 +467,7 @@ pub fn spawn_execute_uninstall_app(
 
         let _ = tx.send(WorkerMessage::ExecutionDone {
             action_label,
-            refresh_section: NavSection::AppsOrphans,
+            refresh_section: NavSection::Applications,
             skipped_permanent_only: 0,
             skipped_blocked,
             result,
@@ -508,7 +515,7 @@ pub fn spawn_execute_clean_orphans(
 
         let _ = tx.send(WorkerMessage::ExecutionDone {
             action_label: "Clean Orphans".to_string(),
-            refresh_section: NavSection::AppsOrphans,
+            refresh_section: NavSection::Applications,
             skipped_permanent_only: 0,
             skipped_blocked,
             result,
@@ -647,7 +654,7 @@ pub fn spawn_execute_trash_duplicates(
             if sel_indices.len() >= group.files.len() {
                 let _ = tx.send(WorkerMessage::ExecutionDone {
                     action_label: "Remove Duplicates".to_string(),
-                    refresh_section: NavSection::Duplicates,
+                    refresh_section: NavSection::MyClutter,
                     skipped_permanent_only: 0,
                     skipped_blocked: sel_indices.len(),
                     result: Err(
@@ -747,7 +754,7 @@ pub fn spawn_execute_trash_duplicates(
 
         let _ = tx.send(WorkerMessage::ExecutionDone {
             action_label: "Remove Duplicates".to_string(),
-            refresh_section: NavSection::Duplicates,
+            refresh_section: NavSection::MyClutter,
             skipped_permanent_only: 0,
             skipped_blocked,
             result,
@@ -828,6 +835,34 @@ pub fn spawn_run_maintenance(
     thread::spawn(move || {
         let res = run_maintenance(action, apply).map_err(|e| e.to_string());
         let _ = tx.send(WorkerMessage::MaintenanceDone(res));
+    });
+}
+
+/// Spawn a non-blocking read-only worker to inspect User and Global LaunchAgents.
+pub fn spawn_load_launch_agents(home: PathBuf, tx: Sender<WorkerMessage>) {
+    thread::spawn(move || {
+        let items = list_launch_agents(&home);
+        let _ = tx.send(WorkerMessage::LaunchAgentsLoaded(Ok(items)));
+    });
+}
+
+/// Spawn a non-blocking worker to safely enable/disable a per-user third-party LaunchAgent
+/// via fail-closed [`toggle_user_launch_agent`].
+pub fn spawn_toggle_launch_agent(
+    home: PathBuf,
+    label: String,
+    plist_path: PathBuf,
+    enable: bool,
+    tx: Sender<WorkerMessage>,
+) {
+    thread::spawn(move || {
+        let result =
+            toggle_user_launch_agent(&home, &label, &plist_path, enable).map_err(|e| e.to_string());
+        let _ = tx.send(WorkerMessage::LaunchAgentToggled {
+            label,
+            enable,
+            result,
+        });
     });
 }
 

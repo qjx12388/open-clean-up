@@ -8,7 +8,10 @@ use ocu_core::audit::{AuditRecord, RestoreReport, TransactionSummary};
 use ocu_core::config::AppConfig;
 use ocu_core::dupes::{DuplicateFile, DuplicateReport};
 use ocu_core::executor::{ExecutionMode, ExecutionReport};
-use ocu_core::maintenance::{DoctorReport, MaintenanceAction, MaintenanceResult};
+use ocu_core::maintenance::{
+    DoctorReport, LaunchAgentItem, LaunchAgentScope, MaintenanceAction, MaintenanceResult,
+    preview_toggle_launch_agent,
+};
 use ocu_core::rules::{RuleCategory, ScanCandidate, ScanReport};
 use ocu_core::scanner::ScanProgress;
 use ocu_safety::SafetyTier;
@@ -21,51 +24,55 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CONFIRM_PREVIEW_PATHS: usize = 8;
 
-/// Top-level sidebar navigation sections in the desktop GUI.
+/// Top-level sidebar navigation sections in the desktop GUI (7 CleanMyMac-inspired modules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavSection {
-    SmartCleanup,
-    AppsOrphans,
+    SmartCare,
+    Cleanup,
+    Performance,
+    Applications,
+    MyClutter,
     SpaceLens,
-    LargeFiles,
-    Duplicates,
-    RestoreDoctor,
+    RestoreSafety,
 }
 
 impl NavSection {
     pub const ALL: &'static [Self] = &[
-        Self::SmartCleanup,
-        Self::AppsOrphans,
+        Self::SmartCare,
+        Self::Cleanup,
+        Self::Performance,
+        Self::Applications,
+        Self::MyClutter,
         Self::SpaceLens,
-        Self::LargeFiles,
-        Self::Duplicates,
-        Self::RestoreDoctor,
+        Self::RestoreSafety,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::SmartCleanup => "Smart Cleanup",
-            Self::AppsOrphans => "Apps & Orphans",
+            Self::SmartCare => "Smart Care",
+            Self::Cleanup => "Cleanup",
+            Self::Performance => "Performance",
+            Self::Applications => "Applications",
+            Self::MyClutter => "My Clutter",
             Self::SpaceLens => "Space Lens",
-            Self::LargeFiles => "Large & Old Files",
-            Self::Duplicates => "Duplicates",
-            Self::RestoreDoctor => "Restore & Doctor",
+            Self::RestoreSafety => "Restore & Safety",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::SmartCleanup => "Scan regenerable caches, logs, developer artifacts, and browser caches",
-            Self::AppsOrphans => "Inspect complete app footprints, uninstall cleanly, and clean leftovers",
-            Self::SpaceLens => "Drill down into APFS directory usage without retaining millions of file paths",
-            Self::LargeFiles => "Find the largest and oldest non-dataless files in any folder",
-            Self::Duplicates => "4-stage BLAKE3 duplicate detection with APFS clone & hardlink protection",
-            Self::RestoreDoctor => "Undo Trash transactions safely via RENAME_EXCL and run host diagnostics",
+            Self::SmartCare => "Unified health scan across system junk, optimization, apps, clutter, and safety",
+            Self::Cleanup => "Scan regenerable caches, logs, developer artifacts, and browser caches",
+            Self::Performance => "Inspect login LaunchAgents and run safe, modern macOS maintenance tasks",
+            Self::Applications => "Inspect complete app footprints, uninstall cleanly, and remove orphaned leftovers",
+            Self::MyClutter => "Find large & old files and 4-stage BLAKE3 duplicates with APFS clone protection",
+            Self::SpaceLens => "Explore APFS storage visually with interactive bubbles and directory drill-down",
+            Self::RestoreSafety => "Undo Trash transactions safely via RENAME_EXCL and inspect macOS host health",
         }
     }
 }
 
-/// Active sub-tab inside [`NavSection::AppsOrphans`].
+/// Active sub-tab inside [`NavSection::Applications`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppsSubTab {
     InstalledApps,
@@ -77,6 +84,93 @@ impl AppsSubTab {
         match self {
             Self::InstalledApps => "Installed Apps",
             Self::Orphans => "Orphaned Leftovers",
+        }
+    }
+}
+
+/// Filter chip for installed applications inside [`NavSection::Applications`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppsFilter {
+    All,
+    User,
+    Running,
+    System,
+}
+
+impl AppsFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::User, Self::Running, Self::System];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::User => "User Apps",
+            Self::Running => "Running",
+            Self::System => "System",
+        }
+    }
+
+    pub fn matches(self, app: &InstalledApp) -> bool {
+        match self {
+            Self::All => true,
+            Self::User => !app.is_system_or_restricted,
+            Self::Running => app.is_running,
+            Self::System => app.is_system_or_restricted,
+        }
+    }
+}
+
+/// Active sub-tab inside [`NavSection::MyClutter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClutterSubTab {
+    LargeFiles,
+    Duplicates,
+}
+
+impl ClutterSubTab {
+    pub const ALL: &'static [Self] = &[Self::LargeFiles, Self::Duplicates];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LargeFiles => "Large & Old Files",
+            Self::Duplicates => "Duplicates",
+        }
+    }
+}
+
+/// Sort order for large/old files inside [`NavSection::MyClutter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LargeSortOrder {
+    LargestFirst,
+    OldestFirst,
+}
+
+impl LargeSortOrder {
+    pub const ALL: &'static [Self] = &[Self::LargestFirst, Self::OldestFirst];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LargestFirst => "Largest First",
+            Self::OldestFirst => "Oldest First",
+        }
+    }
+}
+
+/// Display layout mode inside [`NavSection::SpaceLens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpaceViewMode {
+    Split,
+    Bubbles,
+    List,
+}
+
+impl SpaceViewMode {
+    pub const ALL: &'static [Self] = &[Self::Split, Self::Bubbles, Self::List];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Split => "Split",
+            Self::Bubbles => "Bubbles",
+            Self::List => "List",
         }
     }
 }
@@ -132,6 +226,11 @@ pub enum GuiAction {
     TrashDuplicates(Vec<(usize, usize)>),
     RestoreTransaction(String),
     RunMaintenance(MaintenanceAction),
+    ToggleLaunchAgent {
+        label: String,
+        plist_path: PathBuf,
+        enable: bool,
+    },
 }
 
 /// Modal confirmation descriptor shown before any mutating operation runs.
@@ -159,6 +258,7 @@ impl PendingConfirmation {
         match self.action {
             GuiAction::RestoreTransaction(_) => "RESTORE (RENAME_EXCL)",
             GuiAction::RunMaintenance(_) => "SYSTEM MAINTENANCE",
+            GuiAction::ToggleLaunchAgent { .. } => "LAUNCH AGENT",
             _ => match self.mode {
                 ExecutionMode::DryRun => "DRY RUN (NO CHANGES)",
                 ExecutionMode::Trash => "MOVE TO TRASH",
@@ -171,13 +271,14 @@ impl PendingConfirmation {
 /// Optional follow-up background refresh recommended after [`GuiState::apply_worker_message`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshHint {
-    SmartCleanup,
-    AppsAndOrphans,
+    Cleanup,
+    Applications,
     SpaceLens,
     LargeFiles,
     Duplicates,
     Transactions,
     Doctor,
+    LaunchAgents,
 }
 
 /// Complete GPUI-independent application state for `open-clean-up-gui`.
@@ -191,6 +292,10 @@ pub struct GuiState {
     pub error_banner: Option<String>,
     pub last_progress: Option<ScanProgress>,
 
+    // Smart Care coordination
+    pub smart_care_has_run: bool,
+    pub smart_care_pending: usize,
+
     // Smart Cleanup
     pub smart_report: Option<ScanReport>,
     pub smart_category: SmartCategoryFilter,
@@ -199,8 +304,12 @@ pub struct GuiState {
     pub smart_focused: Option<usize>,
     pub delete_mode: ExecutionMode,
 
-    // Apps & Orphans
+    // Performance & LaunchAgents
+    pub launch_agents: Vec<LaunchAgentItem>,
+
+    // Applications & Orphans
     pub apps_sub_tab: AppsSubTab,
+    pub apps_filter: AppsFilter,
     pub installed_apps: Vec<InstalledApp>,
     pub app_search: String,
     pub selected_app: Option<usize>,
@@ -211,18 +320,20 @@ pub struct GuiState {
 
     // Space Lens
     pub space_root: PathBuf,
+    pub space_view_mode: SpaceViewMode,
     pub disk_tree: Option<DiskTree>,
     pub current_dir_id: u32,
     pub space_selected_node: Option<u32>,
 
-    // Large & Old Files
+    // My Clutter (Large & Old Files + Duplicates)
+    pub clutter_sub_tab: ClutterSubTab,
     pub large_root: PathBuf,
     pub large_min_mb: u64,
     pub large_older_days: Option<u64>,
+    pub large_sort: LargeSortOrder,
     pub large_files: Vec<FileCandidate>,
     pub large_selected: FxHashSet<usize>,
 
-    // Duplicates
     pub dupes_root: PathBuf,
     pub dupes_min_mb: u64,
     pub dupes_report: Option<DuplicateReport>,
@@ -258,12 +369,15 @@ impl GuiState {
             dupes_root: home.clone(),
             home,
             config,
-            active_section: NavSection::SmartCleanup,
+            active_section: NavSection::SmartCare,
             busy: false,
             busy_label: String::new(),
-            status_message: "Ready. Choose a section and start a scan (all deletions default to Trash).".to_string(),
+            status_message: "Ready. Run Smart Care or pick a module (all deletions default to Trash).".to_string(),
             error_banner: None,
             last_progress: None,
+
+            smart_care_has_run: false,
+            smart_care_pending: 0,
 
             smart_report: None,
             smart_category: SmartCategoryFilter::All,
@@ -272,7 +386,10 @@ impl GuiState {
             smart_focused: None,
             delete_mode: ExecutionMode::Trash,
 
+            launch_agents: Vec::new(),
+
             apps_sub_tab: AppsSubTab::InstalledApps,
+            apps_filter: AppsFilter::All,
             installed_apps: Vec::new(),
             app_search: String::new(),
             selected_app: None,
@@ -281,12 +398,15 @@ impl GuiState {
             orphans: Vec::new(),
             orphan_selected: FxHashSet::default(),
 
+            space_view_mode: SpaceViewMode::Split,
             disk_tree: None,
             current_dir_id: 0,
             space_selected_node: None,
 
+            clutter_sub_tab: ClutterSubTab::LargeFiles,
             large_min_mb,
             large_older_days: None,
+            large_sort: LargeSortOrder::LargestFirst,
             large_files: Vec::new(),
             large_selected: FxHashSet::default(),
 
@@ -315,9 +435,69 @@ impl GuiState {
         self.error_banner = None;
     }
 
+    /// Begin a coordinated multi-task Smart Care scan that remains busy until all `pending_tasks`
+    /// sub-scans complete.
+    pub fn begin_smart_care(&mut self, pending_tasks: usize) {
+        self.smart_care_pending = pending_tasks;
+        if pending_tasks > 0 {
+            self.begin_busy("Running Smart Care scan…");
+        } else {
+            self.smart_care_has_run = true;
+        }
+    }
+
+    /// Cancel any active foreground or coordinated Smart Care scan state cleanly.
+    pub fn cancel_busy(&mut self) {
+        self.smart_care_pending = 0;
+        self.footprint_loading = false;
+        self.finish_busy();
+    }
+
     /// Dismiss any visible error banner.
     pub fn clear_error(&mut self) {
         self.error_banner = None;
+    }
+
+    /// Compute `(used_bytes, strict_free_bytes, total_bytes, used_ratio)` from `doctor_report`.
+    pub fn disk_usage_stats(&self) -> Option<(u64, u64, u64, f32)> {
+        let doc = self.doctor_report.as_ref()?;
+        let total = doc.total_disk_bytes?;
+        if total == 0 {
+            return None;
+        }
+        let strict_free = doc.strict_free_bytes?;
+        let used = total.saturating_sub(strict_free);
+        let used_ratio = ((used as f64) / (total as f64)).clamp(0.0, 1.0) as f32;
+        Some((used, strict_free, total, used_ratio))
+    }
+
+    /// Per-category candidate counts and APFS bytes within `smart_max_tier` for Cleanup / Smart Care cards.
+    pub fn smart_category_summaries(&self) -> [(SmartCategoryFilter, usize, u64); 4] {
+        let mut counts = [0usize; 4];
+        let mut bytes = [0u64; 4];
+        if let Some(report) = &self.smart_report {
+            for c in &report.candidates {
+                if c.tier > self.smart_max_tier
+                    || matches!(c.tier, SafetyTier::Manual | SafetyTier::Blocked)
+                {
+                    continue;
+                }
+                let slot = match c.category {
+                    RuleCategory::SystemUserJunk => 0,
+                    RuleCategory::Developer => 1,
+                    RuleCategory::Browsers => 2,
+                    RuleCategory::Trash => 3,
+                };
+                counts[slot] += 1;
+                bytes[slot] = bytes[slot].saturating_add(c.alloc_bytes);
+            }
+        }
+        [
+            (SmartCategoryFilter::SystemUserJunk, counts[0], bytes[0]),
+            (SmartCategoryFilter::Developer, counts[1], bytes[1]),
+            (SmartCategoryFilter::Browsers, counts[2], bytes[2]),
+            (SmartCategoryFilter::Trash, counts[3], bytes[3]),
+        ]
     }
 
     /// Return `true` if any known scan or doctor report detected APFS local snapshots.
@@ -534,22 +714,23 @@ impl GuiState {
     // Apps & Orphans helpers
     // =========================================================================
 
-    /// Indices into `installed_apps` matching `app_search` (case-insensitive substring).
+    /// Indices into `installed_apps` matching `apps_filter` AND `app_search` (case-insensitive substring).
     pub fn filtered_app_indices(&self) -> Vec<usize> {
         let needle = self.app_search.trim().to_ascii_lowercase();
         self.installed_apps
             .iter()
             .enumerate()
             .filter(|(_, app)| {
-                needle.is_empty()
-                    || app.display_name.to_ascii_lowercase().contains(&needle)
-                    || app.name.to_ascii_lowercase().contains(&needle)
-                    || app.bundle_id.to_ascii_lowercase().contains(&needle)
-                    || app
-                        .path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
+                self.apps_filter.matches(app)
+                    && (needle.is_empty()
+                        || app.display_name.to_ascii_lowercase().contains(&needle)
+                        || app.name.to_ascii_lowercase().contains(&needle)
+                        || app.bundle_id.to_ascii_lowercase().contains(&needle)
+                        || app
+                            .path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle))
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -666,6 +847,34 @@ impl GuiState {
     // =========================================================================
     // Large & Old Files helpers
     // =========================================================================
+
+    /// Indices into `large_files` ordered according to `self.large_sort`.
+    pub fn sorted_large_file_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.large_files.len()).collect();
+        match self.large_sort {
+            LargeSortOrder::LargestFirst => {
+                indices.sort_by(|&a, &b| {
+                    let fa = &self.large_files[a];
+                    let fb = &self.large_files[b];
+                    fb.alloc_bytes
+                        .cmp(&fa.alloc_bytes)
+                        .then_with(|| fa.mtime_secs.cmp(&fb.mtime_secs))
+                        .then_with(|| fa.path.cmp(&fb.path))
+                });
+            }
+            LargeSortOrder::OldestFirst => {
+                indices.sort_by(|&a, &b| {
+                    let fa = &self.large_files[a];
+                    let fb = &self.large_files[b];
+                    fa.mtime_secs
+                        .cmp(&fb.mtime_secs)
+                        .then_with(|| fb.alloc_bytes.cmp(&fa.alloc_bytes))
+                        .then_with(|| fa.path.cmp(&fb.path))
+                });
+            }
+        }
+        indices
+    }
 
     /// Toggle selection of a large-file candidate index.
     pub fn toggle_large_file(&mut self, idx: usize) {
@@ -1219,6 +1428,45 @@ impl GuiState {
         Ok(self.confirm_modal.as_ref().expect("just set"))
     }
 
+    /// Stage a Cancel-default confirmation modal to toggle a per-user third-party LaunchAgent.
+    ///
+    /// Rejects Apple agents (`is_apple`) and machine-wide agents (`scope != LaunchAgentScope::User`).
+    pub fn stage_toggle_launch_agent_confirmation(
+        &mut self,
+        idx: usize,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let Some(item) = self.launch_agents.get(idx) else {
+            return Err("Selected LaunchAgent was not found.");
+        };
+        if item.is_apple {
+            return Err("Apple system LaunchAgents cannot be toggled.");
+        }
+        if item.scope != LaunchAgentScope::User {
+            return Err("Only per-user ~/Library/LaunchAgents items can be toggled safely.");
+        }
+
+        let enable = item.disabled;
+        let verb = if enable { "Enable" } else { "Disable" };
+        let cmd = preview_toggle_launch_agent(&item.label, &item.plist_path, enable);
+        let summary = format!("{verb} user LaunchAgent `{}`. Command: `{cmd}`", item.label);
+
+        self.confirm_modal = Some(PendingConfirmation {
+            title: format!("{verb} LaunchAgent"),
+            summary,
+            mode: ExecutionMode::Trash,
+            item_count: 1,
+            total_alloc_bytes: 0,
+            preview_paths: vec![item.plist_path.clone()],
+            has_snapshots: false,
+            action: GuiAction::ToggleLaunchAgent {
+                label: item.label.clone(),
+                plist_path: item.plist_path.clone(),
+                enable,
+            },
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
     // =========================================================================
     // WorkerMessage reducer
     // =========================================================================
@@ -1234,7 +1482,12 @@ impl GuiState {
                 None
             }
             WorkerMessage::SmartScanDone(res) => {
-                self.finish_busy();
+                if let Err(err) = &res
+                    && is_cancelled_error(err)
+                {
+                    return None;
+                }
+                self.complete_foreground_task();
                 match res {
                     Ok(report) => {
                         let cands = report.candidates.len();
@@ -1245,10 +1498,12 @@ impl GuiState {
                         self.smart_selected.clear();
                         self.smart_report = Some(report);
                         self.sync_smart_focus();
-                        self.status_message = format!(
-                            "Smart Scan found {cands} candidate(s) ({}) in {elapsed} ms (skipped: {running} running, {perms} permission).",
-                            format_bytes(bytes)
-                        );
+                        if !self.busy {
+                            self.status_message = format!(
+                                "Smart Scan found {cands} candidate(s) ({}) in {elapsed} ms (skipped: {running} running, {perms} permission).",
+                                format_bytes(bytes)
+                            );
+                        }
                     }
                     Err(err) => {
                         self.set_error(format!("Smart Scan failed: {err}"));
@@ -1257,7 +1512,12 @@ impl GuiState {
                 None
             }
             WorkerMessage::AppsLoaded(res) => {
-                self.finish_busy();
+                if let Err(err) = &res
+                    && is_cancelled_error(err)
+                {
+                    return None;
+                }
+                self.complete_foreground_task();
                 match res {
                     Ok((apps, orphans)) => {
                         let app_count = apps.len();
@@ -1268,9 +1528,11 @@ impl GuiState {
                         self.active_footprint = None;
                         self.footprint_loading = false;
                         self.orphan_selected.clear();
-                        self.status_message = format!(
-                            "Indexed {app_count} installed app(s) and {orphan_count} orphaned leftover(s)."
-                        );
+                        if !self.busy {
+                            self.status_message = format!(
+                                "Indexed {app_count} installed app(s) and {orphan_count} orphaned leftover(s)."
+                            );
+                        }
                     }
                     Err(err) => {
                         self.set_error(format!("Failed to load apps & orphans: {err}"));
@@ -1283,6 +1545,11 @@ impl GuiState {
                 reset_only: _,
                 result,
             } => {
+                if let Err(err) = &result
+                    && is_cancelled_error(err)
+                {
+                    return None;
+                }
                 self.footprint_loading = false;
                 if !self.busy_label.is_empty() && self.busy_label.starts_with("Loading footprint") {
                     self.finish_busy();
@@ -1313,7 +1580,12 @@ impl GuiState {
                 None
             }
             WorkerMessage::DiskAnalyzed(res) => {
-                self.finish_busy();
+                if let Err(err) = &res
+                    && is_cancelled_error(err)
+                {
+                    return None;
+                }
+                self.complete_foreground_task();
                 match res {
                     Ok(tree) => {
                         let total = tree.root().alloc_bytes;
@@ -1324,10 +1596,14 @@ impl GuiState {
                         self.disk_tree = Some(tree);
                         self.current_dir_id = 0;
                         self.space_selected_node = first_child;
-                        self.status_message = format!(
-                            "Analyzed {} across {dirs} directories in {elapsed} ms.",
-                            format_bytes(total)
-                        );
+                        if !self.busy {
+                            self.status_message = format!(
+                                "Analyzed {} across {} directories in {} ms.",
+                                format_bytes(total),
+                                format_count(dirs as u64),
+                                format_count(elapsed)
+                            );
+                        }
                     }
                     Err(err) => {
                         self.set_error(format!("Space Lens failed: {err}"));
@@ -1336,7 +1612,12 @@ impl GuiState {
                 None
             }
             WorkerMessage::LargeFilesDone(res) => {
-                self.finish_busy();
+                if let Err(err) = &res
+                    && is_cancelled_error(err)
+                {
+                    return None;
+                }
+                self.complete_foreground_task();
                 match res {
                     Ok(files) => {
                         let count = files.len();
@@ -1345,10 +1626,12 @@ impl GuiState {
                             .fold(0u64, |acc, f| acc.saturating_add(f.alloc_bytes));
                         self.large_files = files;
                         self.large_selected.clear();
-                        self.status_message = format!(
-                            "Found {count} large file(s) totaling {}.",
-                            format_bytes(total)
-                        );
+                        if !self.busy {
+                            self.status_message = format!(
+                                "Found {count} large file(s) totaling {}.",
+                                format_bytes(total)
+                            );
+                        }
                     }
                     Err(err) => {
                         self.set_error(format!("Large file scan failed: {err}"));
@@ -1357,7 +1640,12 @@ impl GuiState {
                 None
             }
             WorkerMessage::DupesDone(res) => {
-                self.finish_busy();
+                if let Err(err) = &res
+                    && is_cancelled_error(err)
+                {
+                    return None;
+                }
+                self.complete_foreground_task();
                 match res {
                     Ok(report) => {
                         let groups = report.groups.len();
@@ -1366,10 +1654,12 @@ impl GuiState {
                         let elapsed = report.elapsed_ms;
                         self.dupes_selected.clear();
                         self.dupes_report = Some(report);
-                        self.status_message = format!(
-                            "Found {groups} duplicate group(s) ({extra} extra copy/copies, {} reclaimable) in {elapsed} ms.",
-                            format_bytes(reclaim)
-                        );
+                        if !self.busy {
+                            self.status_message = format!(
+                                "Found {groups} duplicate group(s) ({extra} extra copy/copies, {} reclaimable) in {elapsed} ms.",
+                                format_bytes(reclaim)
+                            );
+                        }
                     }
                     Err(err) => {
                         self.set_error(format!("Duplicate scan failed: {err}"));
@@ -1411,27 +1701,30 @@ impl GuiState {
 
                         if !is_dry_run {
                             match refresh_section {
-                                NavSection::SmartCleanup => {
+                                NavSection::SmartCare | NavSection::Cleanup => {
                                     self.smart_selected.clear();
-                                    return Some(RefreshHint::SmartCleanup);
+                                    return Some(RefreshHint::Cleanup);
                                 }
-                                NavSection::AppsOrphans => {
+                                NavSection::Performance => {
+                                    return Some(RefreshHint::LaunchAgents);
+                                }
+                                NavSection::Applications => {
                                     self.orphan_selected.clear();
                                     self.active_footprint = None;
-                                    return Some(RefreshHint::AppsAndOrphans);
+                                    return Some(RefreshHint::Applications);
                                 }
                                 NavSection::SpaceLens => {
                                     return Some(RefreshHint::SpaceLens);
                                 }
-                                NavSection::LargeFiles => {
+                                NavSection::MyClutter => {
+                                    if action_label.to_ascii_lowercase().contains("duplicate") {
+                                        self.dupes_selected.clear();
+                                        return Some(RefreshHint::Duplicates);
+                                    }
                                     self.large_selected.clear();
                                     return Some(RefreshHint::LargeFiles);
                                 }
-                                NavSection::Duplicates => {
-                                    self.dupes_selected.clear();
-                                    return Some(RefreshHint::Duplicates);
-                                }
-                                NavSection::RestoreDoctor => {
+                                NavSection::RestoreSafety => {
                                     return Some(RefreshHint::Transactions);
                                 }
                             }
@@ -1509,7 +1802,8 @@ impl GuiState {
             }
             WorkerMessage::DoctorDone(res) => {
                 // Read-only doctor probe runs concurrently without `begin_busy()`;
-                // do not clear an active foreground scan's busy/progress state.
+                // only clears busy when completing the final task of a Smart Care scan.
+                self.complete_smart_care_background_task();
                 match res {
                     Ok(report) => {
                         let snaps = report.local_snapshots.len();
@@ -1524,6 +1818,43 @@ impl GuiState {
                     }
                     Err(err) => {
                         self.set_error(format!("Doctor diagnostics failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::LaunchAgentsLoaded(res) => {
+                // Read-only LaunchAgents load runs concurrently without `begin_busy()`;
+                // only clears busy when completing the final task of a Smart Care scan.
+                self.complete_smart_care_background_task();
+                match res {
+                    Ok(agents) => {
+                        let count = agents.len();
+                        self.launch_agents = agents;
+                        if !self.busy {
+                            self.status_message =
+                                format!("Loaded {} LaunchAgent(s).", format_count(count as u64));
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Failed to load LaunchAgents: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::LaunchAgentToggled {
+                label,
+                enable,
+                result,
+            } => {
+                self.finish_busy();
+                let verb = if enable { "Enable" } else { "Disable" };
+                match result {
+                    Ok(msg) => {
+                        self.status_message = msg;
+                        return Some(RefreshHint::LaunchAgents);
+                    }
+                    Err(err) => {
+                        self.set_error(format!("{verb} LaunchAgent `{label}` failed: {err}"));
                     }
                 }
                 None
@@ -1559,6 +1890,28 @@ impl GuiState {
         }
     }
 
+    fn complete_foreground_task(&mut self) {
+        if self.smart_care_pending > 0 {
+            self.smart_care_pending -= 1;
+            if self.smart_care_pending == 0 {
+                self.smart_care_has_run = true;
+                self.finish_busy();
+            }
+        } else {
+            self.finish_busy();
+        }
+    }
+
+    fn complete_smart_care_background_task(&mut self) {
+        if self.smart_care_pending > 0 {
+            self.smart_care_pending -= 1;
+            if self.smart_care_pending == 0 {
+                self.smart_care_has_run = true;
+                self.finish_busy();
+            }
+        }
+    }
+
     fn finish_busy(&mut self) {
         self.busy = false;
         self.busy_label.clear();
@@ -1569,6 +1922,10 @@ impl GuiState {
         self.status_message = msg.clone();
         self.error_banner = Some(msg);
     }
+}
+
+fn is_cancelled_error(err: &str) -> bool {
+    err.eq_ignore_ascii_case("operation cancelled")
 }
 
 fn is_shared_clone(file: &DuplicateFile) -> bool {
@@ -1814,7 +2171,13 @@ mod tests {
         let state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
         assert_eq!(state.delete_mode, ExecutionMode::Trash);
         assert_eq!(state.smart_max_tier, SafetyTier::Safe);
-        assert_eq!(state.active_section, NavSection::SmartCleanup);
+        assert_eq!(state.active_section, NavSection::SmartCare);
+        assert_eq!(state.clutter_sub_tab, ClutterSubTab::LargeFiles);
+        assert_eq!(state.large_sort, LargeSortOrder::LargestFirst);
+        assert_eq!(state.apps_filter, AppsFilter::All);
+        assert_eq!(state.space_view_mode, SpaceViewMode::Split);
+        assert!(!state.smart_care_has_run);
+        assert_eq!(state.smart_care_pending, 0);
         assert!(state.confirm_modal.is_none());
         assert!(state.smart_selected.is_empty());
         assert!(state.dupes_selected.is_empty());
@@ -2014,6 +2377,7 @@ mod tests {
             data_real_dev: Some(2),
             local_snapshots: Vec::new(),
             strict_free_bytes: Some(1024),
+            total_disk_bytes: Some(4096),
             important_available_bytes: Some(2048),
             config_path: None,
             config_ok: true,
@@ -2046,5 +2410,296 @@ mod tests {
         assert_eq!(format_plural(2, "file", "files"), "2 files");
         assert_eq!(format_plural(66_151, "file", "files"), "66,151 files");
         assert_eq!(format_plural(1_234_567, "entry", "entries"), "1,234,567 entries");
+    }
+
+    #[test]
+    fn test_apps_filter_and_search() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        let make_app = |name: &str, bid: &str, sys: bool, running: bool| InstalledApp {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            bundle_id: bid.to_string(),
+            version: Some("1.0".to_string()),
+            executable: None,
+            team_id: None,
+            path: PathBuf::from(format!("/Applications/{name}.app")),
+            app_bytes: 0,
+            is_system_or_restricted: sys,
+            is_running: running,
+            helper_bundle_ids: Vec::new(),
+        };
+        state.installed_apps = vec![
+            make_app("Blender", "org.blenderfoundation.blender", false, false),
+            make_app("Zed", "dev.zed.Zed", false, true),
+            make_app("Safari", "com.apple.Safari", true, true),
+        ];
+
+        assert_eq!(state.filtered_app_indices(), vec![0, 1, 2]);
+        state.apps_filter = AppsFilter::User;
+        assert_eq!(state.filtered_app_indices(), vec![0, 1]);
+        state.apps_filter = AppsFilter::Running;
+        assert_eq!(state.filtered_app_indices(), vec![1, 2]);
+        state.apps_filter = AppsFilter::System;
+        assert_eq!(state.filtered_app_indices(), vec![2]);
+
+        // Combined filter + search.
+        state.apps_filter = AppsFilter::Running;
+        state.app_search = "zed".to_string();
+        assert_eq!(state.filtered_app_indices(), vec![1]);
+    }
+
+    #[test]
+    fn test_large_sort_order_indices() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.large_files = vec![
+            FileCandidate {
+                path: PathBuf::from("/Users/test/mid.bin"),
+                alloc_bytes: 500,
+                logical_bytes: 500,
+                mtime_secs: 200,
+                real_dev: 1,
+                ino: 1,
+                nlink: 1,
+                ext_flags: 0,
+            },
+            FileCandidate {
+                path: PathBuf::from("/Users/test/big_new.bin"),
+                alloc_bytes: 1000,
+                logical_bytes: 1000,
+                mtime_secs: 900,
+                real_dev: 1,
+                ino: 2,
+                nlink: 1,
+                ext_flags: 0,
+            },
+            FileCandidate {
+                path: PathBuf::from("/Users/test/small_old.bin"),
+                alloc_bytes: 200,
+                logical_bytes: 200,
+                mtime_secs: 100,
+                real_dev: 1,
+                ino: 3,
+                nlink: 1,
+                ext_flags: 0,
+            },
+        ];
+
+        state.large_sort = LargeSortOrder::LargestFirst;
+        assert_eq!(state.sorted_large_file_indices(), vec![1, 0, 2]);
+
+        state.large_sort = LargeSortOrder::OldestFirst;
+        assert_eq!(state.sorted_large_file_indices(), vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn test_smart_category_summaries_and_disk_usage_stats() {
+        use ocu_core::maintenance::MacOsCapsReport;
+
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        assert!(state.disk_usage_stats().is_none());
+
+        state.smart_report = Some(ScanReport {
+            candidates: vec![
+                dummy_candidate("junk1", RuleCategory::SystemUserJunk, SafetyTier::Safe, 1000, false),
+                dummy_candidate("dev_safe", RuleCategory::Developer, SafetyTier::Safe, 2000, false),
+                dummy_candidate("dev_risky", RuleCategory::Developer, SafetyTier::Risky, 9000, false),
+                dummy_candidate("browser1", RuleCategory::Browsers, SafetyTier::Safe, 3000, false),
+                dummy_candidate("trash1", RuleCategory::Trash, SafetyTier::Risky, 4000, true),
+            ],
+            ..Default::default()
+        });
+
+        // Default max_tier = Safe excludes Risky items.
+        assert_eq!(
+            state.smart_category_summaries(),
+            [
+                (SmartCategoryFilter::SystemUserJunk, 1, 1000),
+                (SmartCategoryFilter::Developer, 1, 2000),
+                (SmartCategoryFilter::Browsers, 1, 3000),
+                (SmartCategoryFilter::Trash, 0, 0),
+            ]
+        );
+
+        state.set_smart_max_tier(SafetyTier::Risky);
+        assert_eq!(
+            state.smart_category_summaries(),
+            [
+                (SmartCategoryFilter::SystemUserJunk, 1, 1000),
+                (SmartCategoryFilter::Developer, 2, 11000),
+                (SmartCategoryFilter::Browsers, 1, 3000),
+                (SmartCategoryFilter::Trash, 1, 4000),
+            ]
+        );
+
+        state.doctor_report = Some(DoctorReport {
+            macos_version: "15.0".to_string(),
+            arch: "aarch64".to_string(),
+            sip_enabled: Some(true),
+            fda_granted: true,
+            nofile_limit: Some(4096),
+            p_cores: 8,
+            caps: MacOsCapsReport {
+                resolve_beneath: true,
+                nofollow_any: true,
+                at_realdev: true,
+                at_symlink_nofollow_any: true,
+                at_resolve_beneath: true,
+                at_nodeletebusy: true,
+                at_unique: true,
+            },
+            ssv_real_dev: Some(1),
+            data_real_dev: Some(2),
+            local_snapshots: Vec::new(),
+            strict_free_bytes: Some(250),
+            total_disk_bytes: Some(1000),
+            important_available_bytes: Some(300),
+            config_path: None,
+            config_ok: true,
+            config_error: None,
+            audit_dir: PathBuf::from("/Users/test/audit"),
+        });
+
+        let (used, free, total, ratio) = state.disk_usage_stats().unwrap();
+        assert_eq!((used, free, total), (750, 250, 1000));
+        assert!((ratio - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_smart_care_pending_keeps_busy_until_all_subscans_finish() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.begin_smart_care(3);
+        assert!(state.busy);
+        assert_eq!(state.smart_care_pending, 3);
+        assert!(!state.smart_care_has_run);
+
+        // Task 1: LaunchAgentsLoaded -> pending 2, still busy.
+        state.apply_worker_message(WorkerMessage::LaunchAgentsLoaded(Ok(Vec::new())));
+        assert!(state.busy);
+        assert_eq!(state.smart_care_pending, 2);
+
+        // Task 2: SmartScanDone -> pending 1, still busy.
+        state.apply_worker_message(WorkerMessage::SmartScanDone(Ok(ScanReport::default())));
+        assert!(state.busy);
+        assert_eq!(state.smart_care_pending, 1);
+
+        // Task 3: AppsLoaded -> pending 0, clears busy and sets smart_care_has_run.
+        state.apply_worker_message(WorkerMessage::AppsLoaded(Ok((Vec::new(), Vec::new()))));
+        assert!(!state.busy);
+        assert_eq!(state.smart_care_pending, 0);
+        assert!(state.smart_care_has_run);
+    }
+
+    #[test]
+    fn test_stage_toggle_launch_agent_confirmation_guards() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.launch_agents = vec![
+            LaunchAgentItem {
+                label: "com.apple.system.agent".to_string(),
+                program: Some("/usr/bin/true".to_string()),
+                plist_path: PathBuf::from("/Users/test/Library/LaunchAgents/com.apple.system.agent.plist"),
+                scope: LaunchAgentScope::User,
+                run_at_load: true,
+                keep_alive: false,
+                disabled: false,
+                is_apple: true,
+            },
+            LaunchAgentItem {
+                label: "com.vendor.global".to_string(),
+                program: Some("/usr/local/bin/global".to_string()),
+                plist_path: PathBuf::from("/Library/LaunchAgents/com.vendor.global.plist"),
+                scope: LaunchAgentScope::Global,
+                run_at_load: true,
+                keep_alive: false,
+                disabled: false,
+                is_apple: false,
+            },
+            LaunchAgentItem {
+                label: "com.vendor.sync".to_string(),
+                program: Some("/usr/local/bin/sync".to_string()),
+                plist_path: PathBuf::from("/Users/test/Library/LaunchAgents/com.vendor.sync.plist"),
+                scope: LaunchAgentScope::User,
+                run_at_load: true,
+                keep_alive: false,
+                disabled: false,
+                is_apple: false,
+            },
+            LaunchAgentItem {
+                label: "com.vendor.paused".to_string(),
+                program: Some("/usr/local/bin/paused".to_string()),
+                plist_path: PathBuf::from("/Users/test/Library/LaunchAgents/com.vendor.paused.plist"),
+                scope: LaunchAgentScope::User,
+                run_at_load: false,
+                keep_alive: false,
+                disabled: true,
+                is_apple: false,
+            },
+        ];
+
+        // Apple & Global agents MUST be refused.
+        assert!(state.stage_toggle_launch_agent_confirmation(0).is_err());
+        assert!(state.stage_toggle_launch_agent_confirmation(1).is_err());
+        assert!(state.stage_toggle_launch_agent_confirmation(99).is_err());
+        assert!(state.confirm_modal.is_none());
+
+        // Active user agent stages a Disable confirmation.
+        let modal_disable = state.stage_toggle_launch_agent_confirmation(2).unwrap();
+        assert_eq!(modal_disable.mode_badge(), "LAUNCH AGENT");
+        assert!(modal_disable.summary.contains("/bin/launchctl disable gui/"));
+        assert_eq!(
+            modal_disable.action,
+            GuiAction::ToggleLaunchAgent {
+                label: "com.vendor.sync".to_string(),
+                plist_path: PathBuf::from("/Users/test/Library/LaunchAgents/com.vendor.sync.plist"),
+                enable: false,
+            }
+        );
+
+        // Disabled user agent stages an Enable confirmation.
+        let modal_enable = state.stage_toggle_launch_agent_confirmation(3).unwrap();
+        assert_eq!(modal_enable.mode_badge(), "LAUNCH AGENT");
+        assert!(modal_enable.summary.contains("/bin/launchctl enable gui/"));
+        assert_eq!(
+            modal_enable.action,
+            GuiAction::ToggleLaunchAgent {
+                label: "com.vendor.paused".to_string(),
+                plist_path: PathBuf::from("/Users/test/Library/LaunchAgents/com.vendor.paused.plist"),
+                enable: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_cancelled_scan_preserves_superseding_busy_scan_without_error_banner() {
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.begin_busy("Analyzing ~/Library/Caches…");
+        state.footprint_loading = true;
+
+        // Cancelled error from a superseded Space Lens / Smart / Apps / Large / Dupes / Footprint
+        // scan must neither clear `busy`/`footprint_loading` nor show a red error banner.
+        for msg in [
+            WorkerMessage::DiskAnalyzed(Err("operation cancelled".to_string())),
+            WorkerMessage::SmartScanDone(Err("Operation Cancelled".to_string())),
+            WorkerMessage::AppsLoaded(Err("operation cancelled".to_string())),
+            WorkerMessage::LargeFilesDone(Err("operation cancelled".to_string())),
+            WorkerMessage::DupesDone(Err("operation cancelled".to_string())),
+            WorkerMessage::FootprintLoaded {
+                app_path: PathBuf::from("/Applications/Demo.app"),
+                reset_only: false,
+                result: Err("operation cancelled".to_string()),
+            },
+        ] {
+            assert!(state.apply_worker_message(msg).is_none());
+            assert!(state.busy, "cancelled scan must not clear superseding busy state");
+            assert!(state.footprint_loading, "cancelled footprint must not clear superseding load");
+            assert!(
+                state.error_banner.is_none(),
+                "cancelled scan must not flash error banner"
+            );
+        }
+
+        // Explicit cancel_busy() clears both busy and footprint_loading.
+        state.cancel_busy();
+        assert!(!state.busy);
+        assert!(!state.footprint_loading);
     }
 }

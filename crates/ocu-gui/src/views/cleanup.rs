@@ -1,13 +1,14 @@
-//! View 1: Smart Cleanup hero card, filters, scrollable candidate list, inspector, and action bar.
+//! View 2: Cleanup with jewel-tinted category summary cards, tier filters, candidate list, and inspector.
 
 use crate::app::CleanUpApp;
 use crate::state::{
     SmartCategoryFilter, display_path, format_age, format_bytes, format_count, format_plural,
 };
 use crate::theme::{
-    self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_STRONG,
-    BORDER_SUBTLE, ButtonVariant, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_INFO,
-    TIER_INFO_SOFT, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT, TIER_SAFE, c, ca,
+    self, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE,
+    ButtonVariant, GRAD_APPLICATIONS, GRAD_CLEANUP, GRAD_MY_CLUTTER, GRAD_SPACE_LENS, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, TIER_INFO, TIER_INFO_SOFT, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY,
+    TIER_RISKY_SOFT, TIER_SAFE, c, ca,
 };
 use crate::workers;
 use gpui::{Context, div, prelude::*, px};
@@ -34,19 +35,84 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .or_else(|| state.doctor_report.as_ref().map(|d| d.local_snapshots.len()))
         .unwrap_or(0);
 
-    // Hero summary card
+    // 4 clickable jewel-tinted Category Summary Cards
+    let summaries = state.smart_category_summaries();
+    let cat_meta = [
+        (GRAD_CLEANUP, "◎"),
+        (GRAD_SPACE_LENS, "❖"),
+        (GRAD_MY_CLUTTER, "◈"),
+        (GRAD_APPLICATIONS, "◉"),
+    ];
+    let mut cat_cards = div().flex().gap_2();
+    for (i, &(cat, count, bytes)) in summaries.iter().enumerate() {
+        let (grad, sym) = cat_meta[i];
+        let active = state.smart_category == cat;
+        cat_cards = cat_cards.child(
+            theme::card()
+                .id(("cat-card", i))
+                .flex_1()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .cursor_pointer()
+                .bg(if active {
+                    theme::gradient_bg_alpha(135., grad.0, grad.1, 0.24, 0.14)
+                } else {
+                    c(BG_CARD).into()
+                })
+                .border_color(if active {
+                    c(grad.0).opacity(0.6)
+                } else {
+                    ca(BORDER_SUBTLE)
+                })
+                .hover(|s| s.border_color(c(grad.0).opacity(0.5)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.state.smart_category == cat {
+                        this.state.set_smart_category(SmartCategoryFilter::All);
+                    } else {
+                        this.state.set_smart_category(cat);
+                    }
+                    cx.notify();
+                }))
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(theme::module_icon(sym, grad.0, grad.1, 24.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(cat.label()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(format!("{} • {}", format_bytes(bytes), count)),
+                        ),
+                ),
+        );
+    }
+
+    // Compact hero strip with emerald selection-ratio bar
     let selection_ratio = if visible_bytes > 0 {
         (selected_bytes as f32 / visible_bytes as f32).clamp(0.0, 1.0)
     } else {
         0.0
     };
 
-    let mut hero = theme::card()
-        .px_4()
-        .py_3()
+    let mut hero = theme::glass_card()
+        .px_3()
+        .py_2()
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap_1()
         .child(
             div()
                 .flex()
@@ -56,43 +122,30 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .items_baseline()
+                        .gap_3()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(c(TEXT_SECONDARY))
-                                .child("RECLAIMABLE (APFS ALLOCATED)"),
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(format_bytes(visible_bytes)),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_baseline()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_2xl()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(c(TEXT_PRIMARY))
-                                        .child(format_bytes(visible_bytes)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c(TIER_SAFE))
-                                        .child(format!(
-                                            "{selected_count} selected ({})",
-                                            format_bytes(selected_bytes)
-                                        )),
-                                ),
+                                .text_xs()
+                                .text_color(c(TIER_SAFE))
+                                .child(format!(
+                                    "{selected_count} selected ({})",
+                                    format_bytes(selected_bytes)
+                                )),
                         ),
                 )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap_1()
+                        .items_center()
+                        .gap_4()
                         .child(
                             div()
                                 .text_xs()
@@ -117,13 +170,18 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                         ),
                 ),
         )
-        .child(theme::storage_bar(selection_ratio, c(TIER_SAFE), 7.));
+        .child(theme::gradient_bar(
+            selection_ratio,
+            GRAD_CLEANUP.0,
+            GRAD_CLEANUP.1,
+            6.,
+        ));
 
     if snapshot_count > 0 {
         hero = hero.child(
             div()
-                .px_3()
-                .py_1p5()
+                .px_2p5()
+                .py_1()
                 .rounded_md()
                 .bg(ca(TIER_MOD_SOFT))
                 .border_1()
@@ -131,25 +189,12 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .text_xs()
                 .text_color(c(TIER_MOD))
                 .child(format!(
-                    "{snapshot_count} APFS local snapshot(s) active — deleted blocks may remain in Purgeable space until thinned."
+                    "{snapshot_count} APFS local snapshot(s) active — deleted blocks may remain Purgeable until thinned."
                 )),
         );
     }
 
-    // Filter row: category pills + max-tier selector
-    let mut cat_row = div().flex().flex_wrap().items_center().gap_1p5();
-    for &cat in SmartCategoryFilter::ALL {
-        let active = state.smart_category == cat;
-        cat_row = cat_row.child(
-            theme::filter_chip(("cat", cat as usize), cat.label(), active).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.state.set_smart_category(cat);
-                    cx.notify();
-                },
-            )),
-        );
-    }
-
+    // Filter row: All chip + Max Tier selector
     let tier_options = [
         (SafetyTier::Safe, "Safe"),
         (SafetyTier::Moderate, "Moderate"),
@@ -178,7 +223,17 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .items_center()
         .justify_between()
         .gap_2()
-        .child(cat_row)
+        .child(
+            theme::filter_chip(
+                "cat-all",
+                "All Categories",
+                state.smart_category == SmartCategoryFilter::All,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.set_smart_category(SmartCategoryFilter::All);
+                cx.notify();
+            })),
+        )
         .child(tier_row);
 
     // Main split: scrollable list + right inspector
@@ -189,7 +244,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         if visible_indices.is_empty() && manual_indices.is_empty() {
             theme::empty_state(
                 "No items match these filters",
-                "Try expanding Max Tier to Moderate/Risky or selecting All categories.",
+                "Try expanding Max Tier to Moderate/Risky or selecting All Categories.",
                 None,
             )
             .into_any_element()
@@ -209,26 +264,23 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 let focused = state.smart_focused == Some(idx);
                 let perm_skip = state.delete_mode == ExecutionMode::Trash && c_item.permanent_only;
 
-                let row_bg = if focused {
-                    c(BG_CARD_SELECTED)
-                } else {
-                    c(BG_CARD)
-                };
-                let border_col = if focused {
-                    c(ACCENT_BLUE).opacity(0.65)
-                } else {
-                    c(BORDER_SUBTLE)
-                };
-
                 let row = div()
                     .id(("smart-cand", idx))
                     .w_full()
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(row_bg)
+                    .bg(if focused {
+                        c(BG_CARD_SELECTED)
+                    } else {
+                        c(BG_CARD)
+                    })
                     .border_1()
-                    .border_color(border_col)
+                    .border_color(if focused {
+                        c(GRAD_CLEANUP.0).opacity(0.6)
+                    } else {
+                        ca(BORDER_SUBTLE)
+                    })
                     .hover(|s| s.bg(c(BG_CARD_HOVER)))
                     .cursor_pointer()
                     .flex()
@@ -388,20 +440,25 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .into_any_element()
     } else {
         theme::empty_state(
-            "No Smart Scan results yet",
+            "No Cleanup results yet",
             "Click Scan to inspect regenerable caches, logs, dev caches, and browser caches.",
             Some(
-                theme::button("smart-empty-scan", "Run Smart Scan", ButtonVariant::Primary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_smart_scan(cx);
-                    }))
-                    .into_any_element(),
+                theme::gradient_button(
+                    "smart-empty-scan",
+                    "Run Cleanup Scan",
+                    GRAD_CLEANUP.0,
+                    GRAD_CLEANUP.1,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_smart_scan(cx);
+                }))
+                .into_any_element(),
             ),
         )
         .into_any_element()
     };
 
-    // Right inspector panel
     let inspector = render_inspector(app, cx);
 
     let split = div()
@@ -410,7 +467,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .flex()
         .gap_3()
         .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(list_panel))
-        .child(div().w(px(300.)).flex_none().min_h_0().flex().flex_col().child(inspector));
+        .child(div().w(px(292.)).flex_none().min_h_0().flex().flex_col().child(inspector));
 
     // Bottom action bar
     let trash_active = state.delete_mode == ExecutionMode::Trash;
@@ -419,7 +476,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .items_center()
         .bg(c(BG_INPUT))
         .border_1()
-        .border_color(c(BORDER_SUBTLE))
+        .border_color(ca(BORDER_SUBTLE))
         .rounded_md()
         .p(px(2.))
         .gap(px(2.))
@@ -479,12 +536,12 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     };
 
     let clean_btn = if can_clean {
-        let variant = if trash_active {
-            ButtonVariant::Primary
+        let (s, e) = if trash_active {
+            GRAD_CLEANUP
         } else {
-            ButtonVariant::Danger
+            (TIER_RISKY, 0xe11d48)
         };
-        theme::button("smart-clean-btn", clean_label, variant).on_click(cx.listener(
+        theme::gradient_button("smart-clean-btn", clean_label, s, e, true).on_click(cx.listener(
             |this, _, _, cx| {
                 if let Err(err) = this.state.stage_smart_cleanup_confirmation() {
                     this.state.error_banner = Some(err.to_string());
@@ -493,7 +550,13 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
             },
         ))
     } else {
-        theme::button("smart-clean-btn", clean_label, ButtonVariant::Disabled)
+        theme::gradient_button(
+            "smart-clean-btn",
+            clean_label,
+            GRAD_CLEANUP.0,
+            GRAD_CLEANUP.1,
+            false,
+        )
     };
 
     let scan_btn = if busy {
@@ -508,7 +571,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
 
     let action_bar = theme::card()
         .px_3()
-        .py_2p5()
+        .py_2()
         .flex()
         .items_center()
         .justify_between()
@@ -549,24 +612,25 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .min_h_0()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
+        .child(cat_cards)
         .child(hero)
         .child(filters_bar)
         .child(split)
         .child(action_bar)
 }
 
-fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
+fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
     let state = &app.state;
-    let mut card = theme::card()
+    let mut card = theme::glass_card()
         .id("smart-inspector")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_3()
+        .p_2p5()
         .flex()
         .flex_col()
-        .gap_1p5();
+        .gap_1();
 
     if let Some(cand) = state.focused_smart_candidate() {
         let reveal_path = cand.path.clone();
@@ -594,11 +658,12 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
             )
             .child(
                 div()
-                    .p_2()
+                    .w_full()
+                    .p_1p5()
                     .rounded_md()
                     .bg(c(BG_INPUT))
                     .border_1()
-                    .border_color(c(BORDER_SUBTLE))
+                    .border_color(ca(BORDER_SUBTLE))
                     .text_xs()
                     .text_color(c(TEXT_SECONDARY))
                     .child(cand.path.display().to_string()),
@@ -654,7 +719,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
         }
 
         card = card.child(
-            div().mt_1().child(
+            div().mt_0p5().child(
                 theme::button("smart-reveal", "Reveal in Finder", ButtonVariant::Secondary)
                     .w_full()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -676,6 +741,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
             )
             .child(
                 div()
+                    .w_full()
                     .text_xs()
                     .text_color(c(TEXT_SECONDARY))
                     .child("Click any candidate row to inspect its canonical path, APFS allocated bytes, and safety metadata."),
@@ -684,7 +750,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
 
     if let Some(report) = &state.smart_report {
         card = card
-            .child(div().h(px(1.)).bg(c(BORDER_STRONG)).my_0p5())
+            .child(div().h(px(1.)).bg(ca(BORDER_STRONG)).my_0p5())
             .child(inspector_kv(
                 "Skipped Running",
                 report.skipped_running.len().to_string(),
@@ -699,7 +765,8 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Into
             ));
     }
 
-    card
+    // Wrap stateful Div cleanly back into concrete Div for caller convenience
+    div().flex_1().min_h_0().flex().flex_col().child(card)
 }
 
 fn inspector_kv(key: &str, value: String) -> impl IntoElement {
@@ -711,6 +778,7 @@ fn inspector_kv(key: &str, value: String) -> impl IntoElement {
         .child(div().text_xs().text_color(c(TEXT_MUTED)).child(key.to_string()))
         .child(
             div()
+                .min_w_0()
                 .text_xs()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(c(TEXT_PRIMARY))

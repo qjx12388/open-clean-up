@@ -6,6 +6,7 @@
 //! authorization remain strictly enforced inside `ocu-safety` and `ocu-core`.
 
 pub mod app;
+pub mod bubble_layout;
 pub mod state;
 pub mod theme;
 pub mod views;

@@ -1,17 +1,138 @@
-//! Views 4 & 5: Large & Old Files (Top-K) and 4-stage BLAKE3 Duplicate Finder.
+//! View 5: My Clutter — segmented Large & Old Files (sortable) and 4-stage BLAKE3 Duplicates.
 
 use crate::app::CleanUpApp;
-use crate::state::{display_path, format_bytes, format_unix_age};
+use crate::state::{
+    ClutterSubTab, LargeSortOrder, display_path, format_bytes, format_unix_age,
+};
 use crate::theme::{
-    self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_INPUT, BORDER_SUBTLE, ButtonVariant, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_SAFE, TIER_SAFE_SOFT, c, ca,
+    self, BG_CARD, BG_CARD_HOVER, BG_INPUT, BORDER_SUBTLE, ButtonVariant, GRAD_MY_CLUTTER,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_SAFE,
+    TIER_SAFE_SOFT, c, ca,
 };
 use crate::workers;
 use gpui::{Context, SharedString, div, prelude::*, px};
 use ocu_core::executor::ExecutionMode;
 use ocu_sys::constants::EF_MAY_SHARE_BLOCKS;
 
-pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
+pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
+    let state = &app.state;
+    let is_large = state.clutter_sub_tab == ClutterSubTab::LargeFiles;
+
+    let large_bytes: u64 = state
+        .large_files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.alloc_bytes));
+    let dup_bytes = state
+        .dupes_report
+        .as_ref()
+        .map(|r| r.total_reclaimable_bytes)
+        .unwrap_or(0);
+
+    let seg_bar = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .bg(c(BG_INPUT))
+                .border_1()
+                .border_color(ca(BORDER_SUBTLE))
+                .rounded_md()
+                .p(px(2.))
+                .gap(px(2.))
+                .child(sub_tab_btn(
+                    "clutter-sub-large",
+                    format!(
+                        "Large & Old Files ({})",
+                        state.large_files.len()
+                    ),
+                    is_large,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.clutter_sub_tab = ClutterSubTab::LargeFiles;
+                        cx.notify();
+                    }),
+                ))
+                .child(sub_tab_btn(
+                    "clutter-sub-dupes",
+                    format!(
+                        "Duplicates ({})",
+                        state
+                            .dupes_report
+                            .as_ref()
+                            .map(|r| r.groups.len())
+                            .unwrap_or(0)
+                    ),
+                    !is_large,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.clutter_sub_tab = ClutterSubTab::Duplicates;
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(theme::pill_badge(
+            format!(
+                "Reclaimable: {}",
+                format_bytes(if is_large { large_bytes } else { dup_bytes })
+            ),
+            c(GRAD_MY_CLUTTER.0),
+            c(GRAD_MY_CLUTTER.0).opacity(0.16),
+        ));
+
+    let body = if is_large {
+        render_large_files(app, cx).into_any_element()
+    } else {
+        render_duplicates(app, cx).into_any_element()
+    };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(seg_bar)
+        .child(body)
+}
+
+fn sub_tab_btn(
+    id: &'static str,
+    label: String,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_3()
+        .py(px(5.))
+        .rounded(px(4.))
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .bg(if active {
+            theme::gradient_bg(120., GRAD_MY_CLUTTER.0, GRAD_MY_CLUTTER.1)
+        } else {
+            ca(0).into()
+        })
+        .text_color(if active {
+            gpui::white()
+        } else {
+            c(TEXT_SECONDARY)
+        })
+        .hover(|s| {
+            if active {
+                s
+            } else {
+                s.bg(c(BG_CARD_HOVER)).text_color(c(TEXT_PRIMARY))
+            }
+        })
+        .on_click(on_click)
+        .child(label)
+}
+
+fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
     let roots = [
         ("Downloads", state.home.join("Downloads")),
@@ -34,13 +155,24 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
     }
 
     let scan_btn = if state.busy {
-        theme::button("lg-scanning", "Scanning…", ButtonVariant::Disabled)
+        theme::gradient_button(
+            "lg-scanning",
+            "Scanning…",
+            GRAD_MY_CLUTTER.0,
+            GRAD_MY_CLUTTER.1,
+            false,
+        )
     } else {
-        theme::button("lg-scan", "Scan Large Files", ButtonVariant::Primary).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.trigger_large_files_scan(cx);
-            },
-        ))
+        theme::gradient_button(
+            "lg-scan",
+            "Scan Large Files",
+            GRAD_MY_CLUTTER.0,
+            GRAD_MY_CLUTTER.1,
+            true,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.trigger_large_files_scan(cx);
+        }))
     };
 
     let size_options = [(50u64, "50 MB"), (100, "100 MB"), (500, "500 MB"), (1024, "1 GB")];
@@ -61,7 +193,12 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
         );
     }
 
-    let age_options = [(None, "Any Age"), (Some(30u64), "30d+"), (Some(90), "90d+"), (Some(180), "180d+")];
+    let age_options = [
+        (None, "Any Age"),
+        (Some(30u64), "30d+"),
+        (Some(90), "90d+"),
+        (Some(180), "180d+"),
+    ];
     let mut age_row = div()
         .flex()
         .items_center()
@@ -76,6 +213,22 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                     cx.notify();
                 },
             )),
+        );
+    }
+
+    let mut sort_row = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Sort:"));
+    for (i, &ord) in LargeSortOrder::ALL.iter().enumerate() {
+        sort_row = sort_row.child(
+            theme::filter_chip(("lg-sort", i), ord.label(), state.large_sort == ord).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.state.large_sort = ord;
+                    cx.notify();
+                }),
+            ),
         );
     }
 
@@ -100,8 +253,18 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                 .justify_between()
                 .gap_2()
                 .child(size_row)
-                .child(age_row),
+                .child(age_row)
+                .child(sort_row),
         );
+
+    let sorted_indices = state.sorted_large_file_indices();
+    let max_bytes = state
+        .large_files
+        .iter()
+        .map(|f| f.alloc_bytes)
+        .max()
+        .unwrap_or(1)
+        .max(1);
 
     let list = if state.large_files.is_empty() {
         if state.busy {
@@ -129,9 +292,11 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
             .flex_col()
             .gap_1();
 
-        for (idx, file) in state.large_files.iter().enumerate() {
+        for idx in sorted_indices {
+            let file = &state.large_files[idx];
             let checked = state.large_selected.contains(&idx);
             let reveal_path = file.path.clone();
+            let ratio = (file.alloc_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
             let file_name = file
                 .path
                 .file_name()
@@ -146,7 +311,11 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                     .rounded_md()
                     .bg(c(BG_CARD))
                     .border_1()
-                    .border_color(c(BORDER_SUBTLE))
+                    .border_color(if checked {
+                        c(GRAD_MY_CLUTTER.0).opacity(0.6)
+                    } else {
+                        ca(BORDER_SUBTLE)
+                    })
                     .hover(|s| s.bg(c(BG_CARD_HOVER)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -170,6 +339,7 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
+                                    .flex_1()
                                     .child(
                                         div()
                                             .text_xs()
@@ -195,14 +365,24 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                             .flex_none()
                             .child(
                                 div()
-                                    .w(px(72.))
+                                    .w(px(76.))
+                                    .child(theme::gradient_bar(
+                                        ratio,
+                                        GRAD_MY_CLUTTER.0,
+                                        GRAD_MY_CLUTTER.1,
+                                        5.,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(64.))
                                     .text_xs()
                                     .text_color(c(TEXT_SECONDARY))
                                     .child(format_unix_age(file.mtime_secs)),
                             )
                             .child(
                                 div()
-                                    .w(px(78.))
+                                    .w(px(76.))
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(c(TEXT_PRIMARY))
@@ -234,19 +414,27 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
         (false, false) => format!("Move Selected to Trash ({})", selected.len()),
     };
     let action_btn = if !state.busy && !selected.is_empty() {
-        let variant = if is_perm {
-            ButtonVariant::Danger
+        let (s, e) = if is_perm {
+            (TIER_RISKY, 0xe11d48)
         } else {
-            ButtonVariant::Primary
+            GRAD_MY_CLUTTER
         };
-        theme::button("lg-trash", action_label, variant).on_click(cx.listener(|this, _, _, cx| {
-            if let Err(err) = this.state.stage_trash_large_files_confirmation() {
-                this.state.error_banner = Some(err.to_string());
-            }
-            cx.notify();
-        }))
+        theme::gradient_button("lg-trash", action_label, s, e, true).on_click(cx.listener(
+            |this, _, _, cx| {
+                if let Err(err) = this.state.stage_trash_large_files_confirmation() {
+                    this.state.error_banner = Some(err.to_string());
+                }
+                cx.notify();
+            },
+        ))
     } else {
-        theme::button("lg-trash", action_label, ButtonVariant::Disabled)
+        theme::gradient_button(
+            "lg-trash",
+            action_label,
+            GRAD_MY_CLUTTER.0,
+            GRAD_MY_CLUTTER.1,
+            false,
+        )
     };
 
     let action_bar = theme::card()
@@ -272,7 +460,11 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
                     div()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!("{} selected ({})", selected.len(), format_bytes(selected_bytes))),
+                        .child(format!(
+                            "{} selected ({})",
+                            selected.len(),
+                            format_bytes(selected_bytes)
+                        )),
                 ),
         )
         .child(action_btn);
@@ -288,7 +480,7 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
         .child(action_bar)
 }
 
-pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
+fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
     let roots = [
         ("Downloads", state.home.join("Downloads")),
@@ -329,13 +521,24 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
     }
 
     let scan_btn = if state.busy {
-        theme::button("dp-scanning", "Scanning…", ButtonVariant::Disabled)
+        theme::gradient_button(
+            "dp-scanning",
+            "Scanning…",
+            GRAD_MY_CLUTTER.0,
+            GRAD_MY_CLUTTER.1,
+            false,
+        )
     } else {
-        theme::button("dp-scan", "Scan Duplicates", ButtonVariant::Primary).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.trigger_dupes_scan(cx);
-            },
-        ))
+        theme::gradient_button(
+            "dp-scan",
+            "Scan Duplicates",
+            GRAD_MY_CLUTTER.0,
+            GRAD_MY_CLUTTER.1,
+            true,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.trigger_dupes_scan(cx);
+        }))
     };
 
     let controls = div()
@@ -378,7 +581,7 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                     .filter(|&f| state.dupes_selected.contains(&(g_idx, f)))
                     .count();
 
-                let mut card = theme::card()
+                let mut card = theme::glass_card()
                     .p_3()
                     .flex()
                     .flex_col()
@@ -398,7 +601,7 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                                         div()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(c(ACCENT_BLUE))
+                                            .text_color(c(GRAD_MY_CLUTTER.0))
                                             .child(format!("Group {}  •  {short_hash}", g_idx + 1)),
                                     )
                                     .when(group.has_shared_clones, |el| {
@@ -548,22 +751,33 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
         (false, false) => format!("Move Selected to Trash ({})", selected.len()),
     };
     let action_btn = if !state.busy && !selected.is_empty() {
-        let variant = if is_perm {
-            ButtonVariant::Danger
+        let (s, e) = if is_perm {
+            (TIER_RISKY, 0xe11d48)
         } else {
-            ButtonVariant::Primary
+            GRAD_MY_CLUTTER
         };
-        theme::button("dp-trash", action_label, variant).on_click(cx.listener(|this, _, _, cx| {
-            if let Err(err) = this.state.stage_trash_duplicates_confirmation() {
-                this.state.error_banner = Some(err.to_string());
-            }
-            cx.notify();
-        }))
+        theme::gradient_button("dp-trash", action_label, s, e, true).on_click(cx.listener(
+            |this, _, _, cx| {
+                if let Err(err) = this.state.stage_trash_duplicates_confirmation() {
+                    this.state.error_banner = Some(err.to_string());
+                }
+                cx.notify();
+            },
+        ))
     } else {
-        theme::button("dp-trash", action_label, ButtonVariant::Disabled)
+        theme::gradient_button(
+            "dp-trash",
+            action_label,
+            GRAD_MY_CLUTTER.0,
+            GRAD_MY_CLUTTER.1,
+            false,
+        )
     };
 
-    let has_dupes = state.dupes_report.as_ref().is_some_and(|r| !r.groups.is_empty());
+    let has_dupes = state
+        .dupes_report
+        .as_ref()
+        .is_some_and(|r| !r.groups.is_empty());
     let keep_newest_btn = if has_dupes {
         theme::button(
             "dp-keep-newest",
@@ -609,7 +823,11 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                     div()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!("{} selected (~{})", selected.len(), format_bytes(selected_bytes))),
+                        .child(format!(
+                            "{} selected (~{})",
+                            selected.len(),
+                            format_bytes(selected_bytes)
+                        )),
                 ),
         )
         .child(action_btn);

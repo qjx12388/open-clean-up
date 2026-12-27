@@ -1,14 +1,16 @@
-//! Root GPUI entity (`CleanUpApp`), transparent titlebar shell, sidebar, confirmation modal,
-//! keyboard shortcuts, and 0%-idle-CPU background channel poller.
+//! Root GPUI entity (`CleanUpApp`), cosmic sidebar shell, Mac Storage mini-card,
+//! Cancel-default confirmation modal, keyboard shortcuts, and idle-quiet channel poller.
 
 use crate::state::{
-    GuiAction, GuiState, NavSection, PendingConfirmation, RefreshHint, display_path, format_bytes,
-    format_count, format_plural,
+    ClutterSubTab, GuiAction, GuiState, NavSection, PendingConfirmation, RefreshHint,
+    display_path, format_bytes, format_count, format_plural,
 };
 use crate::theme::{
-    self, ACCENT_BLUE, BG_BACKDROP, BG_CARD_HOVER, BG_INPUT, BG_SIDEBAR, BG_SURFACE,
-    BORDER_STRONG, BORDER_SUBTLE, ButtonVariant, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT, TIER_SAFE, TIER_SAFE_SOFT, c, ca,
+    self, ACCENT_BLUE, BG_BACKDROP, BG_CARD_HOVER, BG_INPUT, BG_SIDEBAR_BOT, BG_SIDEBAR_TOP,
+    BG_SURFACE_BOT, BG_SURFACE_TOP, BORDER_STRONG, BORDER_SUBTLE, ButtonVariant,
+    GRAD_PERFORMANCE, GRAD_RESTORE_SAFETY, GRAD_SMART_CARE, GRAD_SPACE_LENS, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT, TIER_SAFE,
+    TIER_SAFE_SOFT, c, ca,
 };
 use crate::views;
 use crate::workers::{self, WorkerMessage};
@@ -34,10 +36,32 @@ actions!(
         Nav4,
         Nav5,
         Nav6,
+        Nav7,
         RefreshCurrent,
         CancelActive
     ]
 );
+
+/// Filter chip state for the Performance view's LaunchAgents list (kept on the view shell so
+/// `state.rs` stays unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LaunchAgentFilter {
+    All,
+    User,
+    System,
+}
+
+impl LaunchAgentFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::User, Self::System];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::User => "User",
+            Self::System => "System",
+        }
+    }
+}
 
 /// Root GPUI view entity owning `GuiState`, the shared `SafetyGate`, and background worker channel.
 pub struct CleanUpApp {
@@ -49,11 +73,13 @@ pub struct CleanUpApp {
     pub focus_handle: FocusHandle,
     pub app_search_focus: FocusHandle,
     pub app_search_focused: bool,
+    pub launch_agent_filter: LaunchAgentFilter,
 }
 
 impl CleanUpApp {
     /// Construct the root app shell, start the 50 ms idle-quiet channel poller, and kick off
-    /// initial strictly read-only `Doctor`, `Transactions`, and `Smart Scan` loads.
+    /// fast read-only `Doctor`, `Transactions`, and `LaunchAgents` loads so the sidebar storage
+    /// gauge and health indicators light up immediately without blocking the Smart Care hero.
     pub fn new(
         home: PathBuf,
         config: AppConfig,
@@ -75,12 +101,13 @@ impl CleanUpApp {
             focus_handle,
             app_search_focus,
             app_search_focused: false,
+            launch_agent_filter: LaunchAgentFilter::All,
         };
 
         app.start_poller(cx);
         app.trigger_run_doctor(cx);
         app.trigger_load_transactions(cx);
-        app.trigger_smart_scan(cx);
+        app.trigger_load_launch_agents(cx);
         app
     }
 
@@ -114,11 +141,11 @@ impl CleanUpApp {
 
     fn handle_refresh_hint(&mut self, hint: RefreshHint, cx: &mut Context<Self>) {
         match hint {
-            RefreshHint::SmartCleanup => {
+            RefreshHint::Cleanup => {
                 self.trigger_smart_scan(cx);
                 self.trigger_load_transactions(cx);
             }
-            RefreshHint::AppsAndOrphans => {
+            RefreshHint::Applications => {
                 self.trigger_load_apps_and_orphans(cx);
                 self.trigger_load_transactions(cx);
             }
@@ -136,6 +163,7 @@ impl CleanUpApp {
             }
             RefreshHint::Transactions => self.trigger_load_transactions(cx),
             RefreshHint::Doctor => self.trigger_run_doctor(cx),
+            RefreshHint::LaunchAgents => self.trigger_load_launch_agents(cx),
         }
     }
 
@@ -144,13 +172,21 @@ impl CleanUpApp {
         window.focus(&self.focus_handle);
         self.state.active_section = section;
         match section {
-            NavSection::AppsOrphans if self.state.installed_apps.is_empty() && !self.state.busy => {
+            NavSection::Cleanup if self.state.smart_report.is_none() && !self.state.busy => {
+                self.trigger_smart_scan(cx);
+            }
+            NavSection::Performance
+                if self.state.launch_agents.is_empty() && !self.state.busy =>
+            {
+                self.trigger_load_launch_agents(cx);
+            }
+            NavSection::Applications if self.state.installed_apps.is_empty() && !self.state.busy => {
                 self.trigger_load_apps_and_orphans(cx);
             }
             NavSection::SpaceLens if self.state.disk_tree.is_none() && !self.state.busy => {
                 self.trigger_analyze_disk(cx);
             }
-            NavSection::RestoreDoctor => {
+            NavSection::RestoreSafety => {
                 if self.state.doctor_report.is_none() {
                     self.trigger_run_doctor(cx);
                 }
@@ -169,9 +205,37 @@ impl CleanUpApp {
         }
         if let Some(tok) = &self.cancel_token {
             tok.store(true, Ordering::Relaxed);
-            self.state.status_message = "Cancelling active operation…".to_string();
-            cx.notify();
         }
+        if self.state.busy || self.state.smart_care_pending > 0 {
+            self.state.cancel_busy();
+            self.state.status_message = "Active scan cancelled.".to_string();
+        }
+        cx.notify();
+    }
+
+    /// Coordinated unified Smart Care scan across Cleanup, Applications/Orphans,
+    /// Doctor host health, and LaunchAgents using a single shared cancellation token.
+    pub fn trigger_smart_care_scan(&mut self, cx: &mut Context<Self>) {
+        let cancel = workers::replace_cancel_token(&mut self.cancel_token);
+        self.state.begin_smart_care(4);
+        workers::spawn_smart_scan(
+            Arc::clone(&self.gate),
+            self.state.config.clone(),
+            Arc::clone(&cancel),
+            self.tx.clone(),
+        );
+        workers::spawn_load_apps_and_orphans(
+            Arc::clone(&self.gate),
+            cancel,
+            self.tx.clone(),
+        );
+        workers::spawn_run_doctor(
+            Arc::clone(&self.gate),
+            self.state.config.clone(),
+            self.tx.clone(),
+        );
+        workers::spawn_load_launch_agents(self.state.home.clone(), self.tx.clone());
+        cx.notify();
     }
 
     pub fn trigger_smart_scan(&mut self, cx: &mut Context<Self>) {
@@ -183,6 +247,11 @@ impl CleanUpApp {
             cancel,
             self.tx.clone(),
         );
+        cx.notify();
+    }
+
+    pub fn trigger_load_launch_agents(&mut self, cx: &mut Context<Self>) {
+        workers::spawn_load_launch_agents(self.state.home.clone(), self.tx.clone());
         cx.notify();
     }
 
@@ -306,12 +375,19 @@ impl CleanUpApp {
             return;
         }
         match self.state.active_section {
-            NavSection::SmartCleanup => self.trigger_smart_scan(cx),
-            NavSection::AppsOrphans => self.trigger_load_apps_and_orphans(cx),
+            NavSection::SmartCare => self.trigger_smart_care_scan(cx),
+            NavSection::Cleanup => self.trigger_smart_scan(cx),
+            NavSection::Performance => {
+                self.trigger_load_launch_agents(cx);
+                self.trigger_run_doctor(cx);
+            }
+            NavSection::Applications => self.trigger_load_apps_and_orphans(cx),
+            NavSection::MyClutter => match self.state.clutter_sub_tab {
+                ClutterSubTab::LargeFiles => self.trigger_large_files_scan(cx),
+                ClutterSubTab::Duplicates => self.trigger_dupes_scan(cx),
+            },
             NavSection::SpaceLens => self.trigger_analyze_disk(cx),
-            NavSection::LargeFiles => self.trigger_large_files_scan(cx),
-            NavSection::Duplicates => self.trigger_dupes_scan(cx),
-            NavSection::RestoreDoctor => {
+            NavSection::RestoreSafety => {
                 self.trigger_run_doctor(cx);
                 self.trigger_load_transactions(cx);
             }
@@ -425,7 +501,7 @@ impl CleanUpApp {
                     paths,
                     "large-files".to_string(),
                     "Remove Large Files".to_string(),
-                    NavSection::LargeFiles,
+                    NavSection::MyClutter,
                     pending.mode,
                     cancel,
                     tx,
@@ -460,6 +536,16 @@ impl CleanUpApp {
                 self.state.begin_busy("Running maintenance command…");
                 workers::spawn_run_maintenance(action, true, tx);
             }
+            GuiAction::ToggleLaunchAgent {
+                label,
+                plist_path,
+                enable,
+            } => {
+                let verb = if enable { "Enabling" } else { "Disabling" };
+                self.state
+                    .begin_busy(format!("{verb} LaunchAgent {label}…"));
+                workers::spawn_toggle_launch_agent(home, label, plist_path, enable, tx);
+            }
         }
         cx.notify();
     }
@@ -470,7 +556,10 @@ impl CleanUpApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.app_search_focused || event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+        if !self.app_search_focused
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+        {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -497,110 +586,153 @@ impl CleanUpApp {
 
     fn nav_badge_count(&self, section: NavSection) -> Option<usize> {
         let count = match section {
-            NavSection::SmartCleanup => self.state.filtered_smart_candidate_indices().len(),
-            NavSection::AppsOrphans => self.state.installed_apps.len() + self.state.orphans.len(),
+            NavSection::SmartCare => self
+                .state
+                .smart_report
+                .as_ref()
+                .map(|r| {
+                    r.candidates
+                        .iter()
+                        .filter(|c| c.tier == ocu_safety::SafetyTier::Safe)
+                        .count()
+                })
+                .unwrap_or(0),
+            NavSection::Cleanup => self.state.filtered_smart_candidate_indices().len(),
+            NavSection::Performance => self.state.launch_agents.len(),
+            NavSection::Applications => self.state.installed_apps.len() + self.state.orphans.len(),
+            NavSection::MyClutter => {
+                let dup_groups = self
+                    .state
+                    .dupes_report
+                    .as_ref()
+                    .map(|r| r.groups.len())
+                    .unwrap_or(0);
+                self.state.large_files.len() + dup_groups
+            }
             NavSection::SpaceLens => self
                 .state
                 .disk_tree
                 .as_ref()
                 .map(|t| t.children_sorted(self.state.current_dir_id).len())
                 .unwrap_or(0),
-            NavSection::LargeFiles => self.state.large_files.len(),
-            NavSection::Duplicates => self
-                .state
-                .dupes_report
-                .as_ref()
-                .map(|r| r.groups.len())
-                .unwrap_or(0),
-            NavSection::RestoreDoctor => self.state.transactions.len(),
+            NavSection::RestoreSafety => self.state.transactions.len(),
         };
         (count > 0).then_some(count)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut nav_list = div().flex_1().flex().flex_col().gap_1().px_2p5();
+        let mut nav_list = div().flex_1().min_h_0().flex().flex_col().gap_1().px_2p5();
         for (i, &section) in NavSection::ALL.iter().enumerate() {
+            if section == NavSection::RestoreSafety {
+                nav_list = nav_list.child(
+                    div()
+                        .mx_2()
+                        .my_1p5()
+                        .h(px(1.))
+                        .bg(ca(BORDER_SUBTLE)),
+                );
+            }
+
             let active = self.state.active_section == section;
+            let (grad_start, grad_end) = theme::module_gradient(section);
+            let sym = theme::module_symbol(section);
             let badge = self.nav_badge_count(section);
-            nav_list = nav_list.child(
-                div()
-                    .id(("nav", i))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if active { c(ACCENT_BLUE) } else { ca(0) })
-                    .hover(|s| {
-                        if active {
-                            s
-                        } else {
-                            s.bg(c(BG_CARD_HOVER))
-                        }
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.navigate(section, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
+
+            let mut row = div()
+                .id(("nav", i))
+                .px_2p5()
+                .py_1p5()
+                .rounded_lg()
+                .border_1()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.navigate(section, window, cx);
+                }));
+
+            if active {
+                row = row
+                    .bg(theme::gradient_bg_alpha(120., grad_start, grad_end, 0.24, 0.14))
+                    .border_color(c(grad_start).opacity(0.45));
+            } else {
+                row = row
+                    .border_color(ca(0))
+                    .hover(|s| s.bg(c(BG_CARD_HOVER).opacity(0.75)));
+            }
+
+            row = row
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .flex_1()
+                        .child(theme::module_icon(sym, grad_start, grad_end, 22.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    c(TEXT_PRIMARY)
+                                } else {
+                                    c(TEXT_SECONDARY)
+                                })
+                                .truncate()
+                                .child(section.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_none()
+                        .when_some(badge, |el, n| {
+                            el.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(if active {
-                                        gpui::white().opacity(0.75)
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(if active {
+                                        gpui::white().opacity(0.18)
                                     } else {
-                                        c(TEXT_MUTED)
+                                        c(BG_INPUT)
                                     })
-                                    .child(format!("⌘{}", i + 1)),
-                            )
-                            .child(
-                                div()
+                                    .border_1()
+                                    .border_color(ca(BORDER_SUBTLE))
                                     .text_xs()
-                                    .font_weight(if active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::MEDIUM
-                                    })
                                     .text_color(if active {
                                         gpui::white()
                                     } else {
-                                        c(TEXT_SECONDARY)
+                                        c(TEXT_MUTED)
                                     })
-                                    .truncate()
-                                    .child(section.label()),
-                            ),
-                    )
-                    .when_some(badge, |el, n| {
-                        el.child(
+                                    .child(n.to_string()),
+                            )
+                        })
+                        .child(
                             div()
-                                .flex_none()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(if active {
-                                    gpui::white().opacity(0.22)
-                                } else {
-                                    c(BG_INPUT)
-                                })
                                 .text_xs()
                                 .text_color(if active {
-                                    gpui::white()
+                                    gpui::white().opacity(0.65)
                                 } else {
-                                    c(TEXT_MUTED)
+                                    c(TEXT_MUTED).opacity(0.7)
                                 })
-                                .child(n.to_string()),
-                        )
-                    }),
-            );
+                                .child(format!("⌘{}", i + 1)),
+                        ),
+                );
+
+            nav_list = nav_list.child(row);
         }
 
+        // Bottom Mac Storage Assistant Mini-Card
         let mode_pill = match self.state.delete_mode {
             ExecutionMode::Trash => theme::pill_badge("Mode: Trash", c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
             ExecutionMode::Permanent => {
@@ -609,59 +741,173 @@ impl CleanUpApp {
             ExecutionMode::DryRun => theme::pill_badge("Mode: Dry Run", c(TIER_MOD), ca(TIER_MOD_SOFT)),
         };
 
+        let disk_stats = self.state.disk_usage_stats();
+        let (sip_dot_color, sip_text) = match self.state.doctor_report.as_ref().and_then(|d| d.sip_enabled) {
+            Some(true) => (c(TIER_SAFE), "SIP On"),
+            Some(false) => (c(TIER_RISKY), "SIP Off"),
+            None => (c(TEXT_MUTED), "SIP …"),
+        };
+        let (fda_dot_color, fda_text) = match self.state.doctor_report.as_ref() {
+            Some(d) if d.fda_granted => (c(TIER_SAFE), "FDA On"),
+            Some(_) => (c(TIER_MOD), "FDA Ltd"),
+            None => (c(TEXT_MUTED), "FDA …"),
+        };
+
+        let storage_card = div()
+            .id("sidebar-storage-card")
+            .mx_2p5()
+            .mb_2p5()
+            .p_3()
+            .rounded_xl()
+            .bg(c(BG_INPUT).opacity(0.88))
+            .border_1()
+            .border_color(ca(BORDER_SUBTLE))
+            .cursor_pointer()
+            .hover(|s| s.border_color(ca(BORDER_STRONG)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.navigate(NavSection::RestoreSafety, window, cx);
+            }))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("Macintosh HD"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(match disk_stats {
+                                Some((_, free, _, _)) => format!("{} free", format_bytes(free)),
+                                None => "Probing…".to_string(),
+                            }),
+                    ),
+            )
+            .child(match disk_stats {
+                Some((_, _, _, used_ratio)) => {
+                    let (start, end) = if used_ratio >= 0.88 {
+                        (TIER_RISKY, 0xf97316)
+                    } else if used_ratio >= 0.72 {
+                        (0xf59e0b, 0xf97316)
+                    } else {
+                        GRAD_SPACE_LENS
+                    };
+                    theme::gradient_bar(used_ratio, start, end, 6.)
+                }
+                None => theme::storage_bar(0.0, c(ACCENT_BLUE), 6.),
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(sip_dot_color))
+                            .child(div().text_xs().text_color(c(TEXT_MUTED)).child(sip_text)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(fda_dot_color))
+                            .child(div().text_xs().text_color(c(TEXT_MUTED)).child(fda_text)),
+                    ),
+            );
+
         div()
-            .w(px(220.))
+            .w(px(236.))
             .flex_none()
             .h_full()
-            .bg(c(BG_SIDEBAR))
+            .bg(theme::gradient_bg(180., BG_SIDEBAR_TOP, BG_SIDEBAR_BOT))
             .border_r_1()
-            .border_color(c(BORDER_SUBTLE))
+            .border_color(ca(BORDER_SUBTLE))
             .flex()
             .flex_col()
             .child(
                 // Reserve clean vertical headroom for transparent macOS traffic lights
                 div()
-                    .pt(px(40.))
-                    .px_4()
-                    .pb_4()
+                    .pt(px(38.))
+                    .px_3p5()
+                    .pb_3p5()
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
+                    .items_center()
+                    .gap_2p5()
+                    .child(theme::smart_care_orb(
+                        32.,
+                        self.state.busy,
+                        GRAD_SMART_CARE.0,
+                        GRAD_SMART_CARE.1,
+                        "",
+                        "",
+                    ))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child("Open Clean Up"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c(TEXT_MUTED))
-                            .child(format!("v{}  •  Safety-First APFS", env!("CARGO_PKG_VERSION"))),
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("Open Clean Up"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(format!("v{}  •  APFS Safe", env!("CARGO_PKG_VERSION"))),
+                            ),
                     ),
             )
             .child(nav_list)
             .child(
                 div()
-                    .p_3()
-                    .border_t_1()
-                    .border_color(c(BORDER_SUBTLE))
+                    .pt_2()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
-                    .child(div().flex().child(mode_pill))
+                    .child(storage_card)
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(c(TEXT_MUTED))
-                            .child("⌘R refresh  •  Esc cancel"),
+                            .px_3()
+                            .py_2p5()
+                            .border_t_1()
+                            .border_color(ca(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().flex().child(mode_pill))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("⌘R refresh  •  Esc cancel"),
+                            ),
                     ),
             )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let section = self.state.active_section;
+        let (grad_start, grad_end) = theme::module_gradient(section);
+        let sym = theme::module_symbol(section);
+
         let progress_widget = if self.state.busy {
             let detail = match &self.state.last_progress {
                 Some(p) if p.alloc_bytes > 0 => format!(
@@ -684,7 +930,7 @@ impl CleanUpApp {
                 .gap_2p5()
                 .child(
                     div()
-                        .max_w(px(360.))
+                        .max_w(px(460.))
                         .text_xs()
                         .text_color(c(TIER_MOD))
                         .truncate()
@@ -703,11 +949,11 @@ impl CleanUpApp {
         };
 
         div()
-            .h(px(58.))
+            .h(px(60.))
             .flex_none()
             .px_5()
             .border_b_1()
-            .border_color(c(BORDER_SUBTLE))
+            .border_color(ca(BORDER_SUBTLE))
             .flex()
             .items_center()
             .justify_between()
@@ -715,21 +961,29 @@ impl CleanUpApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .gap_2p5()
                     .min_w_0()
+                    .child(theme::module_icon(sym, grad_start, grad_end, 28.))
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child(section.label()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c(TEXT_MUTED))
-                            .truncate()
-                            .child(section.description()),
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(section.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(TEXT_MUTED))
+                                    .truncate()
+                                    .child(section.description()),
+                            ),
                     ),
             )
             .child(progress_widget)
@@ -744,6 +998,7 @@ impl CleanUpApp {
         let (badge_fg, badge_bg) = match modal.action {
             GuiAction::RestoreTransaction(_) => (c(ACCENT_BLUE), ca(0x3b82f626)),
             GuiAction::RunMaintenance(_) => (c(TIER_MOD), ca(TIER_MOD_SOFT)),
+            GuiAction::ToggleLaunchAgent { .. } => (c(GRAD_PERFORMANCE.0), ca(0x6366f126)),
             _ if is_perm => (c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
             _ => (c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
         };
@@ -751,21 +1006,23 @@ impl CleanUpApp {
         let confirm_label = match modal.action {
             GuiAction::RestoreTransaction(_) => "Restore Transaction",
             GuiAction::RunMaintenance(_) => "Run Command",
+            GuiAction::ToggleLaunchAgent { enable: true, .. } => "Enable",
+            GuiAction::ToggleLaunchAgent { enable: false, .. } => "Disable",
             _ if is_perm => "Delete Permanently",
             _ => "Move to Trash",
         };
-        let confirm_variant = if is_perm {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Primary
+        let confirm_variant = match modal.action {
+            GuiAction::ToggleLaunchAgent { enable: false, .. } => ButtonVariant::Danger,
+            _ if is_perm => ButtonVariant::Danger,
+            _ => ButtonVariant::Primary,
         };
 
-        let mut card = theme::card()
+        let mut card = theme::glass_card()
             .w(px(500.))
             .border_color(if is_perm {
                 c(TIER_RISKY).opacity(0.65)
             } else {
-                c(BORDER_STRONG)
+                ca(BORDER_STRONG)
             })
             .p_5()
             .flex()
@@ -800,6 +1057,8 @@ impl CleanUpApp {
                     .p_2p5()
                     .rounded_md()
                     .bg(c(BG_INPUT))
+                    .border_1()
+                    .border_color(ca(BORDER_SUBTLE))
                     .child(
                         div()
                             .text_xs()
@@ -827,22 +1086,23 @@ impl CleanUpApp {
                 .rounded_md()
                 .bg(c(BG_INPUT))
                 .border_1()
-                .border_color(c(BORDER_SUBTLE))
+                .border_color(ca(BORDER_SUBTLE))
                 .flex()
                 .flex_col()
                 .gap_1();
             for p in &modal.preview_paths {
                 preview = preview.child(
                     div()
+                        .w_full()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .truncate()
                         .child(p.display().to_string()),
                 );
             }
             if modal.item_count > modal.preview_paths.len() {
                 preview = preview.child(
                     div()
+                        .w_full()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
                         .child(format!(
@@ -935,12 +1195,13 @@ impl CleanUpApp {
 impl Render for CleanUpApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.state.active_section {
-            NavSection::SmartCleanup => views::smart_cleanup::render(self, cx).into_any_element(),
-            NavSection::AppsOrphans => views::apps_orphans::render(self, cx).into_any_element(),
+            NavSection::SmartCare => views::smart_care::render(self, cx).into_any_element(),
+            NavSection::Cleanup => views::cleanup::render(self, cx).into_any_element(),
+            NavSection::Performance => views::performance::render(self, cx).into_any_element(),
+            NavSection::Applications => views::applications::render(self, cx).into_any_element(),
+            NavSection::MyClutter => views::my_clutter::render(self, cx).into_any_element(),
             NavSection::SpaceLens => views::space_lens::render(self, cx).into_any_element(),
-            NavSection::LargeFiles => views::large_dupes::render_large_files(self, cx).into_any_element(),
-            NavSection::Duplicates => views::large_dupes::render_duplicates(self, cx).into_any_element(),
-            NavSection::RestoreDoctor => views::restore_doctor::render(self, cx).into_any_element(),
+            NavSection::RestoreSafety => views::restore_safety::render(self, cx).into_any_element(),
         };
 
         let error_banner = self.state.error_banner.clone();
@@ -951,8 +1212,8 @@ impl Render for CleanUpApp {
             .flex_none()
             .px_5()
             .border_t_1()
-            .border_color(c(BORDER_SUBTLE))
-            .bg(c(BG_SIDEBAR))
+            .border_color(ca(BORDER_SUBTLE))
+            .bg(c(BG_SIDEBAR_BOT))
             .flex()
             .items_center()
             .justify_between()
@@ -970,7 +1231,7 @@ impl Render for CleanUpApp {
                 div()
                     .flex_none()
                     .text_xs()
-                    .text_color(c(TEXT_MUTED))
+                    .text_color(c(GRAD_RESTORE_SAFETY.0))
                     .child("Safe APFS Mode • I1–I12 Active"),
             );
 
@@ -981,22 +1242,25 @@ impl Render for CleanUpApp {
                 cx.quit();
             }))
             .on_action(cx.listener(|this, _: &Nav1, window, cx| {
-                this.navigate(NavSection::SmartCleanup, window, cx);
+                this.navigate(NavSection::SmartCare, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Nav2, window, cx| {
-                this.navigate(NavSection::AppsOrphans, window, cx);
+                this.navigate(NavSection::Cleanup, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Nav3, window, cx| {
-                this.navigate(NavSection::SpaceLens, window, cx);
+                this.navigate(NavSection::Performance, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Nav4, window, cx| {
-                this.navigate(NavSection::LargeFiles, window, cx);
+                this.navigate(NavSection::Applications, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Nav5, window, cx| {
-                this.navigate(NavSection::Duplicates, window, cx);
+                this.navigate(NavSection::MyClutter, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Nav6, window, cx| {
-                this.navigate(NavSection::RestoreDoctor, window, cx);
+                this.navigate(NavSection::SpaceLens, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Nav7, window, cx| {
+                this.navigate(NavSection::RestoreSafety, window, cx);
             }))
             .on_action(cx.listener(|this, _: &RefreshCurrent, _, cx| {
                 this.refresh_current_section(cx);
@@ -1016,7 +1280,7 @@ impl Render for CleanUpApp {
             .relative()
             .size_full()
             .flex()
-            .bg(c(BG_SURFACE))
+            .bg(theme::gradient_bg(160., BG_SURFACE_TOP, BG_SURFACE_BOT))
             .text_color(c(TEXT_PRIMARY))
             .child(self.render_sidebar(cx))
             .child(
@@ -1065,7 +1329,7 @@ impl Render for CleanUpApp {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .p_5()
+                            .p_4()
                             .flex()
                             .flex_col()
                             .child(content),
@@ -1076,7 +1340,7 @@ impl Render for CleanUpApp {
     }
 }
 
-/// Bind native macOS keyboard shortcuts (`⌘1`–`⌘6`, `⌘R`, `Esc`, `⌘Q`) on the GPUI `App`.
+/// Bind native macOS keyboard shortcuts (`⌘1`–`⌘7`, `⌘R`, `Esc`, `⌘Q`) on the GPUI `App`.
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new("cmd-q", Quit, None),
@@ -1086,6 +1350,7 @@ pub fn register_key_bindings(cx: &mut App) {
         gpui::KeyBinding::new("cmd-4", Nav4, Some("CleanUpApp")),
         gpui::KeyBinding::new("cmd-5", Nav5, Some("CleanUpApp")),
         gpui::KeyBinding::new("cmd-6", Nav6, Some("CleanUpApp")),
+        gpui::KeyBinding::new("cmd-7", Nav7, Some("CleanUpApp")),
         gpui::KeyBinding::new("cmd-r", RefreshCurrent, Some("CleanUpApp")),
         gpui::KeyBinding::new("escape", CancelActive, Some("CleanUpApp")),
     ]);
