@@ -2,7 +2,7 @@
 
 use crate::app::CleanUpApp;
 use crate::state::{
-    SmartCategoryFilter, display_path, format_age, format_bytes, format_count, format_plural,
+    SmartCategoryFilter, display_path, format_age, format_bytes, format_count,
 };
 use crate::theme::{
     self, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE,
@@ -17,6 +17,8 @@ use ocu_safety::SafetyTier;
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let selected_bytes = state.selected_smart_alloc_bytes();
     let visible_bytes = state.visible_smart_alloc_bytes();
     let selected_count = state.selected_smart_indices().len();
@@ -88,7 +90,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(c(TEXT_PRIMARY))
-                                .child(cat.label()),
+                                .child(locale.smart_category(cat)),
                         )
                         .child(
                             div()
@@ -135,9 +137,10 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                             div()
                                 .text_xs()
                                 .text_color(c(TIER_SAFE))
-                                .child(format!(
-                                    "{selected_count} selected ({})",
-                                    format_bytes(selected_bytes)
+                                .child(locale.fmt_selected_bytes(
+                                    selected_count,
+                                    &format_bytes(selected_bytes),
+                                    false,
                                 )),
                         ),
                 )
@@ -151,7 +154,8 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                 .text_xs()
                                 .text_color(c(TEXT_SECONDARY))
                                 .child(format!(
-                                    "Strict Free: {}",
+                                    "{}: {}",
+                                    t.cleanup_strict_free,
                                     strict_free
                                         .map(format_bytes)
                                         .unwrap_or_else(|| "—".to_string())
@@ -162,7 +166,8 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                 .text_xs()
                                 .text_color(c(TEXT_MUTED))
                                 .child(format!(
-                                    "Finder Available: {}",
+                                    "{}: {}",
+                                    t.cleanup_finder_avail,
                                     important_free
                                         .map(format_bytes)
                                         .unwrap_or_else(|| "—".to_string())
@@ -188,23 +193,21 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .border_color(c(TIER_MOD).opacity(0.4))
                 .text_xs()
                 .text_color(c(TIER_MOD))
-                .child(format!(
-                    "{snapshot_count} APFS local snapshot(s) active — deleted blocks may remain Purgeable until thinned."
-                )),
+                .child(locale.fmt_snapshot_banner(snapshot_count)),
         );
     }
 
     // Filter row: All chip + Max Tier selector
     let tier_options = [
-        (SafetyTier::Safe, "Safe"),
-        (SafetyTier::Moderate, "Moderate"),
-        (SafetyTier::Risky, "Risky"),
+        (SafetyTier::Safe, t.cleanup_tier_safe),
+        (SafetyTier::Moderate, t.cleanup_tier_mod),
+        (SafetyTier::Risky, t.cleanup_tier_risky),
     ];
     let mut tier_row = div()
         .flex()
         .items_center()
         .gap_1p5()
-        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Max Tier:"));
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child(t.cleanup_max_tier));
     for (i, &(tier, label)) in tier_options.iter().enumerate() {
         let active = state.smart_max_tier == tier;
         tier_row = tier_row.child(
@@ -226,7 +229,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .child(
             theme::filter_chip(
                 "cat-all",
-                "All Categories",
+                t.cleanup_all_categories,
                 state.smart_category == SmartCategoryFilter::All,
             )
             .on_click(cx.listener(|this, _, _, cx| {
@@ -243,8 +246,8 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     let list_panel = if let Some(report) = &state.smart_report {
         if visible_indices.is_empty() && manual_indices.is_empty() {
             theme::empty_state(
-                "No items match these filters",
-                "Try expanding Max Tier to Moderate/Risky or selecting All Categories.",
+                t.cleanup_empty_filtered_t,
+                t.cleanup_empty_filtered_s,
                 None,
             )
             .into_any_element()
@@ -311,7 +314,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                     }))
                                     .child(theme::checkbox(checked, false)),
                             )
-                            .child(theme::tier_pill(c_item.tier))
+                            .child(theme::tier_pill_i18n(c_item.tier, locale))
                             .child(
                                 div()
                                     .flex()
@@ -329,11 +332,18 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(c(TEXT_PRIMARY))
                                                     .truncate()
-                                                    .child(c_item.rule_name.clone()),
+                                                    .child(
+                                                        locale
+                                                            .rule_name(
+                                                                &c_item.rule_id,
+                                                                &c_item.rule_name,
+                                                            )
+                                                            .to_string(),
+                                                    ),
                                             )
                                             .when(perm_skip, |el| {
                                                 el.child(theme::pill_badge(
-                                                    "PERM ONLY",
+                                                    t.cleanup_perm_only_badge,
                                                     c(TIER_MOD),
                                                     ca(TIER_MOD_SOFT),
                                                 ))
@@ -347,7 +357,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                             .child(format!(
                                                 "{}  •  {}",
                                                 display_path(&c_item.path, Some(&state.home)),
-                                                format_plural(c_item.file_count, "file", "files")
+                                                locale.fmt_files(c_item.file_count)
                                             )),
                                     ),
                             ),
@@ -373,7 +383,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(c(TEXT_SECONDARY))
-                        .child("Manual / Informational Items (never auto-deleted)"),
+                        .child(t.cleanup_manual_heading),
                 );
                 for &m_idx in &manual_indices {
                     let m = &report.manual_items[m_idx];
@@ -392,7 +402,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                     .gap_2p5()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(theme::tier_pill(SafetyTier::Manual))
+                                    .child(theme::tier_pill_i18n(SafetyTier::Manual, locale))
                                     .child(
                                         div()
                                             .flex()
@@ -404,7 +414,11 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(c(TEXT_SECONDARY))
                                                     .truncate()
-                                                    .child(m.rule_name.clone()),
+                                                    .child(
+                                                        locale
+                                                            .rule_name(&m.rule_id, &m.rule_name)
+                                                            .to_string(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -433,19 +447,19 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         }
     } else if busy {
         theme::empty_state(
-            "Scanning macOS caches and developer artifacts…",
-            "Using parallel getattrlistbulk(2) with dataless iCloud protection active.",
+            t.cleanup_empty_scanning_t,
+            t.cleanup_empty_scanning_s,
             None,
         )
         .into_any_element()
     } else {
         theme::empty_state(
-            "No Cleanup results yet",
-            "Click Scan to inspect regenerable caches, logs, dev caches, and browser caches.",
+            t.cleanup_empty_idle_t,
+            t.cleanup_empty_idle_s,
             Some(
                 theme::gradient_button(
                     "smart-empty-scan",
-                    "Run Cleanup Scan",
+                    t.cleanup_run_scan,
                     GRAD_CLEANUP.0,
                     GRAD_CLEANUP.1,
                     true,
@@ -496,10 +510,9 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     c(TEXT_SECONDARY)
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.set_delete_mode(ExecutionMode::Trash);
-                    cx.notify();
+                    this.set_delete_mode_and_sync_menu(ExecutionMode::Trash, cx);
                 }))
-                .child("Move to Trash"),
+                .child(t.cleanup_mode_trash_btn),
         )
         .child(
             div()
@@ -517,22 +530,19 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     c(TEXT_SECONDARY)
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.set_delete_mode(ExecutionMode::Permanent);
-                    cx.notify();
+                    this.set_delete_mode_and_sync_menu(ExecutionMode::Permanent, cx);
                 }))
-                .child("Permanent"),
+                .child(t.cleanup_mode_perm_btn),
         );
 
     let can_clean = !busy && selected_count > 0;
     let clean_label = if perm_only_count > 0 && trash_active {
-        format!(
-            "Clean ({} eligible)",
-            selected_count.saturating_sub(perm_only_count)
+        locale.fmt_clean_btn(
+            selected_count,
+            Some(selected_count.saturating_sub(perm_only_count)),
         )
-    } else if selected_count > 0 {
-        format!("Clean Selected ({selected_count})")
     } else {
-        "Clean Selected".to_string()
+        locale.fmt_clean_btn(selected_count, None)
     };
 
     let clean_btn = if can_clean {
@@ -560,9 +570,9 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     };
 
     let scan_btn = if busy {
-        theme::button("smart-scanning-btn", "Scanning…", ButtonVariant::Disabled)
+        theme::button("smart-scanning-btn", t.common_scanning, ButtonVariant::Disabled)
     } else {
-        theme::button("smart-scan-btn", "Scan", ButtonVariant::Secondary).on_click(cx.listener(
+        theme::button("smart-scan-btn", t.common_scan, ButtonVariant::Secondary).on_click(cx.listener(
             |this, _, _, cx| {
                 this.trigger_smart_scan(cx);
             },
@@ -583,14 +593,18 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .gap_2()
                 .child(scan_btn)
                 .child(
-                    theme::button("smart-select-safe", "Select All Safe", ButtonVariant::Secondary)
+                    theme::button(
+                        "smart-select-safe",
+                        t.cleanup_select_all_safe,
+                        ButtonVariant::Secondary,
+                    )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.select_all_safe_smart();
                             cx.notify();
                         })),
                 )
                 .child(
-                    theme::button("smart-clear", "Clear", ButtonVariant::Secondary).on_click(
+                    theme::button("smart-clear", t.common_clear, ButtonVariant::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.state.clear_smart_selection();
                             cx.notify();
@@ -622,6 +636,8 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
 
 fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let mut card = theme::glass_card()
         .id("smart-inspector")
         .flex_1()
@@ -641,7 +657,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(theme::tier_pill(cand.tier))
+                    .child(theme::tier_pill_i18n(cand.tier, locale))
                     .child(
                         div()
                             .text_xs()
@@ -654,7 +670,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                     .text_sm()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(c(TEXT_PRIMARY))
-                    .child(cand.rule_name.clone()),
+                    .child(locale.rule_name(&cand.rule_id, &cand.rule_name).to_string()),
             )
             .child(
                 div()
@@ -668,13 +684,13 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                     .text_color(c(TEXT_SECONDARY))
                     .child(cand.path.display().to_string()),
             )
-            .child(inspector_kv("Rule ID", cand.rule_id.clone()))
-            .child(inspector_kv("APFS Allocated", format_bytes(cand.alloc_bytes)))
-            .child(inspector_kv("Logical Size", format_bytes(cand.logical_bytes)))
-            .child(inspector_kv("Files", format_count(cand.file_count)));
+            .child(inspector_kv(t.cleanup_kv_rule_id, cand.rule_id.clone()))
+            .child(inspector_kv(t.cleanup_kv_apfs_alloc, format_bytes(cand.alloc_bytes)))
+            .child(inspector_kv(t.cleanup_kv_logical, format_bytes(cand.logical_bytes)))
+            .child(inspector_kv(t.cleanup_kv_files, format_count(cand.file_count)));
 
         if let Some(age) = cand.age_secs {
-            card = card.child(inspector_kv("Age", format_age(age)));
+            card = card.child(inspector_kv(t.cleanup_kv_age, format_age(age)));
         }
         if cand.permanent_only {
             card = card.child(
@@ -687,7 +703,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                     .border_color(c(TIER_MOD).opacity(0.4))
                     .text_xs()
                     .text_color(c(TIER_MOD))
-                    .child("Requires Permanent Delete — skipped automatically in Trash mode."),
+                    .child(t.cleanup_perm_only_note),
             );
         }
         if cand.fda_required {
@@ -699,7 +715,7 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                     .bg(ca(TIER_INFO_SOFT))
                     .text_xs()
                     .text_color(c(TIER_INFO))
-                    .child("May require Full Disk Access for complete visibility."),
+                    .child(t.cleanup_fda_note),
             );
         }
         if let Some(warn) = &cand.running_app_warning {
@@ -711,16 +727,16 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                     .bg(ca(TIER_RISKY_SOFT))
                     .text_xs()
                     .text_color(c(TIER_RISKY))
-                    .child(format!("Running app detected: {warn}")),
+                    .child(format!("{}: {warn}", t.cleanup_running_warn)),
             );
         }
         if let Some(hint) = &cand.manual_hint {
-            card = card.child(inspector_kv("Note", hint.clone()));
+            card = card.child(inspector_kv(t.cleanup_kv_note, hint.clone()));
         }
 
         card = card.child(
             div().mt_0p5().child(
-                theme::button("smart-reveal", "Reveal in Finder", ButtonVariant::Secondary)
+                theme::button("smart-reveal", t.common_reveal_finder, ButtonVariant::Secondary)
                     .w_full()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Err(err) = workers::reveal_in_finder(&reveal_path) {
@@ -737,14 +753,14 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_PRIMARY))
-                    .child("Inspector"),
+                    .child(t.cleanup_inspector_title),
             )
             .child(
                 div()
                     .w_full()
                     .text_xs()
                     .text_color(c(TEXT_SECONDARY))
-                    .child("Click any candidate row to inspect its canonical path, APFS allocated bytes, and safety metadata."),
+                    .child(t.cleanup_inspector_hint),
             );
     }
 
@@ -752,15 +768,15 @@ fn render_inspector(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div
         card = card
             .child(div().h(px(1.)).bg(ca(BORDER_STRONG)).my_0p5())
             .child(inspector_kv(
-                "Skipped Running",
+                t.cleanup_kv_skipped_run,
                 report.skipped_running.len().to_string(),
             ))
             .child(inspector_kv(
-                "Skipped Permissions",
+                t.cleanup_kv_skipped_perm,
                 report.skipped_permission_denied.len().to_string(),
             ))
             .child(inspector_kv(
-                "Scan Elapsed",
+                t.cleanup_kv_elapsed,
                 format!("{} ms", report.elapsed_ms),
             ));
     }

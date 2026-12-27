@@ -26,6 +26,8 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
 
 fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let active_filter = app.launch_agent_filter;
 
     let filtered: Vec<(usize, &_)> = state
@@ -42,19 +44,18 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
     let mut filter_chips = div().flex().items_center().gap_1p5();
     for (i, &flt) in LaunchAgentFilter::ALL.iter().enumerate() {
         filter_chips = filter_chips.child(
-            theme::filter_chip(("la-flt", i), flt.label(), active_filter == flt).on_click(
-                cx.listener(move |this, _, _, cx| {
+            theme::filter_chip(("la-flt", i), locale.launch_agent_filter(flt), active_filter == flt)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.launch_agent_filter = flt;
                     cx.notify();
-                }),
-            ),
+                })),
         );
     }
 
     let refresh_btn = if state.busy {
-        theme::button("la-refreshing", "Refreshing…", ButtonVariant::Disabled)
+        theme::button("la-refreshing", t.common_refreshing, ButtonVariant::Disabled)
     } else {
-        theme::button("la-refresh", "Refresh", ButtonVariant::Secondary).on_click(cx.listener(
+        theme::button("la-refresh", t.common_refresh, ButtonVariant::Secondary).on_click(cx.listener(
             |this, _, _, cx| {
                 this.trigger_load_launch_agents(cx);
             },
@@ -76,36 +77,22 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c(TEXT_PRIMARY))
-                        .child("Login & Background Items"),
+                        .child(t.perf_agents_title),
                 )
                 .child(
                     div()
                         .w_full()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .child(format!(
-                            "{} shown of {} LaunchAgent(s). Only non-Apple User agents can be toggled.",
-                            format_count(filtered.len() as u64),
-                            format_count(state.launch_agents.len() as u64)
-                        )),
+                        .child(locale.fmt_launch_agents_sub(filtered.len(), state.launch_agents.len())),
                 ),
         )
         .child(refresh_btn);
 
     let list_el = if state.launch_agents.is_empty() {
-        theme::empty_state(
-            "No LaunchAgents loaded",
-            "Click Refresh to inspect ~/Library/LaunchAgents and /Library/LaunchAgents.",
-            None,
-        )
-        .into_any_element()
+        theme::empty_state(t.perf_empty_none_t, t.perf_empty_none_s, None).into_any_element()
     } else if filtered.is_empty() {
-        theme::empty_state(
-            "No matching LaunchAgents",
-            "Switch the filter chip above to view all user or system agents.",
-            None,
-        )
-        .into_any_element()
+        theme::empty_state(t.perf_empty_flt_t, t.perf_empty_flt_s, None).into_any_element()
     } else {
         let mut scroll = div()
             .id("la-scroll")
@@ -119,25 +106,27 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
         for (idx, item) in filtered {
             let can_toggle = item.scope == LaunchAgentScope::User && !item.is_apple;
             let scope_badge = match item.scope {
-                LaunchAgentScope::User => {
-                    theme::pill_badge("USER", c(GRAD_PERFORMANCE.1), c(GRAD_PERFORMANCE.1).opacity(0.16))
-                }
+                LaunchAgentScope::User => theme::pill_badge(
+                    t.perf_badge_user,
+                    c(GRAD_PERFORMANCE.1),
+                    c(GRAD_PERFORMANCE.1).opacity(0.16),
+                ),
                 LaunchAgentScope::Global => {
-                    theme::pill_badge("GLOBAL", c(TIER_INFO), ca(TIER_INFO_SOFT))
+                    theme::pill_badge(t.perf_badge_global, c(TIER_INFO), ca(TIER_INFO_SOFT))
                 }
             };
             let state_badge = if item.disabled {
-                theme::pill_badge("DISABLED", c(TEXT_MUTED), ca(TIER_INFO_SOFT))
+                theme::pill_badge(t.perf_badge_disabled, c(TEXT_MUTED), ca(TIER_INFO_SOFT))
             } else {
-                theme::pill_badge("ENABLED", c(TIER_SAFE), ca(TIER_SAFE_SOFT))
+                theme::pill_badge(t.perf_badge_enabled, c(TIER_SAFE), ca(TIER_SAFE_SOFT))
             };
             let reveal_path = item.plist_path.clone();
 
             let toggle_btn = if can_toggle && !state.busy {
                 let (label, variant) = if item.disabled {
-                    ("Enable", ButtonVariant::Primary)
+                    (t.common_enable, ButtonVariant::Primary)
                 } else {
-                    ("Disable", ButtonVariant::Secondary)
+                    (t.common_disable, ButtonVariant::Secondary)
                 };
                 theme::button(("la-toggle", idx), label, variant).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -148,7 +137,11 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
                     },
                 ))
             } else {
-                let label = if item.disabled { "Enable" } else { "Disable" };
+                let label = if item.disabled {
+                    t.common_enable
+                } else {
+                    t.common_disable
+                };
                 theme::button(("la-toggle", idx), label, ButtonVariant::Disabled)
             };
 
@@ -189,7 +182,7 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
                                     .child(scope_badge)
                                     .when(item.is_apple, |el| {
                                         el.child(theme::pill_badge(
-                                            "APPLE",
+                                            t.perf_badge_apple,
                                             c(TIER_INFO),
                                             ca(TIER_INFO_SOFT),
                                         ))
@@ -197,7 +190,7 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
                                     .child(state_badge)
                                     .when(item.run_at_load, |el| {
                                         el.child(theme::pill_badge(
-                                            "RUN AT LOAD",
+                                            t.perf_badge_run_at_load,
                                             c(TIER_MOD),
                                             ca(TIER_MOD_SOFT),
                                         ))
@@ -226,7 +219,7 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
                             .gap_1p5()
                             .flex_none()
                             .child(
-                                theme::button(("la-rev", idx), "Reveal", ButtonVariant::Secondary)
+                                theme::button(("la-rev", idx), t.common_reveal, ButtonVariant::Secondary)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Err(err) = workers::reveal_in_finder(&reveal_path) {
                                             this.state.error_banner = Some(err);
@@ -256,6 +249,8 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
 
 fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let busy = state.busy;
     let snapshot_count = state
         .doctor_report
@@ -266,7 +261,6 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
 
     struct MaintTaskSpec {
         id: &'static str,
-        title: &'static str,
         sym: &'static str,
         grad: (u32, u32),
         action: MaintenanceAction,
@@ -276,7 +270,6 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
     let tasks = [
         MaintTaskSpec {
             id: "maint-thin",
-            title: "Thin Local Snapshots",
             sym: "◎",
             grad: GRAD_SPACE_LENS,
             action: MaintenanceAction::ThinSnapshots {
@@ -287,7 +280,6 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
         },
         MaintTaskSpec {
             id: "maint-dns",
-            title: "Flush DNS Cache",
             sym: "⚡",
             grad: GRAD_PERFORMANCE,
             action: MaintenanceAction::FlushDns,
@@ -295,7 +287,6 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
         },
         MaintTaskSpec {
             id: "maint-ql",
-            title: "Reset QuickLook Cache",
             sym: "◈",
             grad: GRAD_CLEANUP,
             action: MaintenanceAction::ResetQuickLook,
@@ -322,20 +313,19 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c(TEXT_PRIMARY))
-                        .child("Maintenance Tasks"),
+                        .child(t.perf_maint_title),
                 )
                 .child(
                     div()
                         .w_full()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .child("Opt-in, previewed commands executed only after confirmation."),
+                        .child(t.perf_maint_sub),
                 ),
         );
 
     for MaintTaskSpec {
         id,
-        title,
         sym,
         grad,
         action,
@@ -343,9 +333,9 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
     } in tasks
     {
         let btn = if busy {
-            theme::button(id, "Run…", ButtonVariant::Disabled)
+            theme::button(id, t.common_run_ellipsis, ButtonVariant::Disabled)
         } else {
-            theme::button(id, "Run…", ButtonVariant::Secondary).on_click(cx.listener(
+            theme::button(id, t.common_run_ellipsis, ButtonVariant::Secondary).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if let Err(err) = this.state.stage_maintenance_confirmation(action) {
                         this.state.error_banner = Some(err.to_string());
@@ -383,7 +373,7 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(c(TEXT_PRIMARY))
-                                        .child(title),
+                                        .child(locale.maintenance_title(action)),
                                 )
                                 .when_some(count_pill, |el, n| {
                                     el.child(theme::pill_badge(
@@ -400,7 +390,7 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
                         .w_full()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(action.description()),
+                        .child(locale.maintenance_desc(action)),
                 )
                 .child(
                     div()
@@ -432,14 +422,14 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_SECONDARY))
-                    .child("Why no RAM purge or periodic scripts?"),
+                    .child(t.perf_why_title),
             )
             .child(
                 div()
                     .w_full()
                     .text_xs()
                     .text_color(c(TEXT_MUTED))
-                    .child("macOS manages unified memory automatically, and Apple removed legacy `periodic` scripts in macOS Sequoia. This tool only exposes real, effective commands."),
+                    .child(t.perf_why_body),
             ),
     );
 

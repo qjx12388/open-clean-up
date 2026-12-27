@@ -2,7 +2,8 @@
 
 use crate::app::CleanUpApp;
 use crate::bubble_layout;
-use crate::state::{SpaceViewMode, display_path, format_bytes, format_count, format_plural};
+use crate::i18n::{Locale, RootKey};
+use crate::state::{SpaceViewMode, display_path, format_bytes};
 use crate::theme::{
     self, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE, ButtonVariant,
     GRAD_SPACE_LENS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_RISKY, c, ca,
@@ -14,13 +15,15 @@ use ocu_core::executor::ExecutionMode;
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
 
     // Quick root selector pills
     let roots = [
-        ("Caches", state.home.join("Library/Caches")),
-        ("Developer", state.home.join("Library/Developer")),
-        ("Downloads", state.home.join("Downloads")),
-        ("Home", state.home.clone()),
+        (locale.root_label(RootKey::Caches), state.home.join("Library/Caches")),
+        (locale.root_label(RootKey::Developer), state.home.join("Library/Developer")),
+        (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
+        (locale.root_label(RootKey::Home), state.home.clone()),
     ];
 
     let mut root_bar = div().flex().flex_wrap().items_center().gap_1p5();
@@ -71,14 +74,14 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     this.state.space_view_mode = mode;
                     cx.notify();
                 }))
-                .child(mode.label()),
+                .child(locale.space_view_mode(mode)),
         );
     }
 
     let scan_btn = if state.busy {
         theme::gradient_button(
             "space-analyzing",
-            "Analyzing…",
+            t.space_analyzing,
             GRAD_SPACE_LENS.0,
             GRAD_SPACE_LENS.1,
             false,
@@ -86,7 +89,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     } else {
         theme::gradient_button(
             "space-scan",
-            "Analyze",
+            t.space_analyze,
             GRAD_SPACE_LENS.0,
             GRAD_SPACE_LENS.1,
             true,
@@ -114,14 +117,14 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         .flex_wrap()
         .gap_1p5()
         .child(if can_go_up {
-            theme::button("space-up", "← Up", ButtonVariant::Secondary).on_click(cx.listener(
+            theme::button("space-up", t.space_up, ButtonVariant::Secondary).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.state.navigate_space_up();
                     cx.notify();
                 },
             ))
         } else {
-            theme::button("space-up", "← Up", ButtonVariant::Disabled)
+            theme::button("space-up", t.space_up, ButtonVariant::Disabled)
         });
 
     for (i, (node_id, label)) in crumbs.into_iter().enumerate() {
@@ -168,22 +171,16 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     .flex_none()
                     .text_xs()
                     .text_color(c(TEXT_SECONDARY))
-                    .child(format!(
-                        "{} allocated  •  {}  •  {}  •  {} ms",
-                        format_bytes(cur_node.alloc_bytes),
-                        format_plural(cur_node.file_count, "file", "files"),
-                        format_plural(cur_node.dir_count, "dir", "dirs"),
-                        format_count(tree.elapsed_ms)
+                    .child(locale.fmt_space_header_meta(
+                        &format_bytes(cur_node.alloc_bytes),
+                        cur_node.file_count,
+                        cur_node.dir_count,
+                        tree.elapsed_ms,
                     )),
             );
 
         let view_area = if kids.is_empty() {
-            theme::empty_state(
-                "No subdirectories here",
-                "Files live directly inside this directory. Click Up to return to the parent folder.",
-                None,
-            )
-            .into_any_element()
+            theme::empty_state(t.space_no_subdirs_t, t.space_no_subdirs_s, None).into_any_element()
         } else {
             match state.space_view_mode {
                 SpaceViewMode::Split => div()
@@ -191,7 +188,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     .min_h_0()
                     .flex()
                     .gap_3()
-                    .child(render_bubble_canvas(tree, &kids, 420., 460., cx))
+                    .child(render_bubble_canvas(locale, tree, &kids, 420., 460., cx))
                     .child(
                         div()
                             .flex_1()
@@ -216,7 +213,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(render_bubble_canvas(tree, &kids, 740., 460., cx))
+                    .child(render_bubble_canvas(locale, tree, &kids, 740., 460., cx))
                     .into_any_element(),
                 SpaceViewMode::List => div()
                     .flex_1()
@@ -246,20 +243,15 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
             .child(view_area)
             .into_any_element()
     } else if state.busy {
-        theme::empty_state(
-            "Analyzing disk usage…",
-            "Building a compact directory arena via parallel getattrlistbulk(2).",
-            None,
-        )
-        .into_any_element()
+        theme::empty_state(t.space_loading_t, t.space_loading_s, None).into_any_element()
     } else {
         theme::empty_state(
-            "Space Lens ready",
-            "Pick a quick root above and click Analyze to explore APFS storage bubbles.",
+            t.space_idle_t,
+            t.space_idle_s,
             Some(
                 theme::gradient_button(
                     "space-empty-go",
-                    "Analyze Selected Root",
+                    t.space_analyze_selected,
                     GRAD_SPACE_LENS.0,
                     GRAD_SPACE_LENS.1,
                     true,
@@ -322,6 +314,7 @@ fn format_bubble_size(bytes: u64) -> String {
 }
 
 fn render_bubble_canvas(
+    locale: Locale,
     tree: &DiskTree,
     kids: &[&DirNode],
     width: f32,
@@ -449,7 +442,7 @@ fn render_bubble_canvas(
             .bottom(px(10.))
             .text_xs()
             .text_color(c(TEXT_MUTED))
-            .child("Click any bubble to drill down"),
+            .child(locale.t().space_bubble_hint),
     );
 
     canvas
@@ -465,6 +458,8 @@ fn render_dir_list(
     cx: &mut Context<CleanUpApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let mut scroll = div()
         .id("space-scroll")
         .flex_1()
@@ -489,9 +484,9 @@ fn render_dir_list(
         let full_path = tree.full_path(node_id);
         let is_perm = state.delete_mode == ExecutionMode::Permanent;
         let (del_label, del_variant) = if is_perm {
-            ("Delete", ButtonVariant::Danger)
+            (t.common_delete, ButtonVariant::Danger)
         } else {
-            ("Trash", ButtonVariant::Secondary)
+            (t.common_trash, ButtonVariant::Secondary)
         };
 
         let rev_path = full_path.clone();
@@ -503,7 +498,7 @@ fn render_dir_list(
             .child(
                 theme::button(
                     ("space-rev", node_id as usize),
-                    "Reveal",
+                    t.common_reveal,
                     ButtonVariant::Secondary,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -607,8 +602,8 @@ fn render_dir_list(
                                 .whitespace_nowrap()
                                 .child(format!(
                                     "{} • {} • {:.1}%",
-                                    format_plural(node.file_count, "file", "files"),
-                                    format_plural(node.dir_count, "dir", "dirs"),
+                                    locale.fmt_files(node.file_count),
+                                    locale.fmt_dirs(node.dir_count),
                                     pct
                                 )),
                         ),
@@ -663,8 +658,8 @@ fn render_dir_list(
                                 .text_color(c(TEXT_MUTED))
                                 .child(format!(
                                     "{} • {}",
-                                    format_plural(node.file_count, "file", "files"),
-                                    format_plural(node.dir_count, "dir", "dirs")
+                                    locale.fmt_files(node.file_count),
+                                    locale.fmt_dirs(node.dir_count)
                                 )),
                         ),
                 )

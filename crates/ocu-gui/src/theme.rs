@@ -1,5 +1,6 @@
 //! CleanMyMac-inspired Deep Cosmic Obsidian palette and reusable GPUI `0.2.2` UI primitives.
 
+use crate::i18n::Locale;
 use crate::state::NavSection;
 use gpui::{
     AnyElement, Background, BoxShadow, Div, Hsla, SharedString, Stateful, div, linear_color_stop,
@@ -350,6 +351,12 @@ pub fn pill_badge(label: impl Into<SharedString>, fg: Hsla, soft_bg: Hsla) -> Di
 pub fn tier_pill(tier: SafetyTier) -> Div {
     let (fg, bg, label) = tier_colors(tier);
     pill_badge(label, fg, bg)
+}
+
+/// Localized safety-tier badge reusing [`tier_colors`].
+pub fn tier_pill_i18n(tier: SafetyTier, locale: Locale) -> Div {
+    let (fg, bg, _) = tier_colors(tier);
+    pill_badge(locale.tier_badge(tier), fg, bg)
 }
 
 /// Clickable filter chip / segmented pill.

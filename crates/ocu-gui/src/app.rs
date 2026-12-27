@@ -1,9 +1,10 @@
 //! Root GPUI entity (`CleanUpApp`), cosmic sidebar shell, Mac Storage mini-card,
 //! Cancel-default confirmation modal, keyboard shortcuts, and idle-quiet channel poller.
 
+use crate::i18n::Locale;
 use crate::state::{
-    ClutterSubTab, GuiAction, GuiState, NavSection, PendingConfirmation, RefreshHint,
-    display_path, format_bytes, format_count, format_plural,
+    AppsSubTab, ClutterSubTab, GuiAction, GuiState, NavSection, PendingConfirmation, RefreshHint,
+    display_path, format_bytes, format_count,
 };
 use crate::theme::{
     self, ACCENT_BLUE, BG_BACKDROP, BG_CARD_HOVER, BG_INPUT, BG_SIDEBAR_BOT, BG_SIDEBAR_TOP,
@@ -16,8 +17,8 @@ use crate::views;
 use crate::workers::{self, WorkerMessage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gpui::{
-    App, Context, FocusHandle, KeyDownEvent, MouseButton, Render, Window, actions, div,
-    prelude::*, px,
+    App, ClipboardItem, Context, FocusHandle, KeyDownEvent, Menu, MenuItem, MouseButton, OsAction,
+    Render, SystemMenuType, Window, actions, div, prelude::*, px,
 };
 use ocu_core::config::AppConfig;
 use ocu_core::executor::ExecutionMode;
@@ -31,6 +32,22 @@ actions!(
     ocu_gui,
     [
         Quit,
+        AboutApp,
+        HideApp,
+        HideOthers,
+        ShowAllApps,
+        SetLocaleEn,
+        SetLocaleZhCn,
+        SetLocaleJa,
+        SetLocaleKo,
+        SetLocaleEs,
+        RunSmartCare,
+        ShowMainWindow,
+        CloseWindow,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll,
         MinimizeWindow,
         ZoomWindow,
         ToggleFullScreen,
@@ -42,7 +59,12 @@ actions!(
         Nav6,
         Nav7,
         RefreshCurrent,
-        CancelActive
+        CancelActive,
+        SetModeTrash,
+        SetModePermanent,
+        OpenGitHub,
+        OpenIssues,
+        RunDiagnostics
     ]
 );
 
@@ -78,6 +100,7 @@ pub struct CleanUpApp {
     pub app_search_focus: FocusHandle,
     pub app_search_focused: bool,
     pub launch_agent_filter: LaunchAgentFilter,
+    pub show_about_modal: bool,
 }
 
 impl CleanUpApp {
@@ -88,6 +111,7 @@ impl CleanUpApp {
         home: PathBuf,
         config: AppConfig,
         gate: Arc<RwLock<SafetyGate>>,
+        initial_locale: Locale,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -96,8 +120,12 @@ impl CleanUpApp {
         let app_search_focus = cx.focus_handle();
         window.focus(&focus_handle);
 
+        let mut state = GuiState::new(home, config);
+        state.set_locale(initial_locale);
+        state.status_message = initial_locale.t().status_ready.to_string();
+
         let mut app = Self {
-            state: GuiState::new(home, config),
+            state,
             gate,
             tx,
             rx,
@@ -106,6 +134,7 @@ impl CleanUpApp {
             app_search_focus,
             app_search_focused: false,
             launch_agent_filter: LaunchAgentFilter::All,
+            show_about_modal: false,
         };
 
         app.start_poller(cx);
@@ -113,6 +142,72 @@ impl CleanUpApp {
         app.trigger_load_transactions(cx);
         app.trigger_load_launch_agents(cx);
         app
+    }
+
+    /// Switch the UI display language immediately, persist it to `config.toml` while preserving
+    /// all other config keys, and rebuild the native macOS menu bar in the new language.
+    pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
+        self.state.set_locale(locale);
+        self.state.config.language = Some(locale.code().to_string());
+        if let Err(err) = AppConfig::save_language_preference(locale.code()) {
+            tracing::warn!("failed to persist language preference: {err}");
+        }
+        cx.set_menus(build_menus(locale, self.state.delete_mode));
+        self.state.status_message = locale.fmt_language_switched();
+        cx.notify();
+    }
+
+    /// Update the execution mode (`Trash` / `Permanent`) and keep the `File` menu checkmarks in sync.
+    pub fn set_delete_mode_and_sync_menu(&mut self, mode: ExecutionMode, cx: &mut Context<Self>) {
+        self.state.set_delete_mode(mode);
+        cx.set_menus(build_menus(self.state.locale, mode));
+        self.state.status_message = self.state.locale.fmt_status_mode_switched(mode);
+        cx.notify();
+    }
+
+    fn active_copy_text(&self) -> Option<String> {
+        if self.app_search_focused && !self.state.app_search.is_empty() {
+            return Some(self.state.app_search.clone());
+        }
+        match self.state.active_section {
+            NavSection::Cleanup => self
+                .state
+                .focused_smart_candidate()
+                .map(|c| c.path.display().to_string()),
+            NavSection::Applications => self
+                .state
+                .selected_app_ref()
+                .map(|a| a.path.display().to_string()),
+            NavSection::SpaceLens => self
+                .state
+                .disk_tree
+                .as_ref()
+                .map(|t| t.full_path(self.state.current_dir_id).display().to_string()),
+            NavSection::RestoreSafety => self.state.selected_tx.clone(),
+            _ => None,
+        }
+    }
+
+    fn handle_edit_select_all(&mut self, cx: &mut Context<Self>) {
+        let locale = self.state.locale;
+        match self.state.active_section {
+            NavSection::Cleanup => {
+                self.state.select_all_safe_smart();
+                self.state.status_message = locale.t().status_selected_all_safe.to_string();
+                cx.notify();
+            }
+            NavSection::Applications if self.state.apps_sub_tab == AppsSubTab::Orphans => {
+                self.state.select_all_deletable_orphans();
+                self.state.status_message = locale.t().status_selected_all_orphans.to_string();
+                cx.notify();
+            }
+            NavSection::MyClutter if self.state.clutter_sub_tab == ClutterSubTab::Duplicates => {
+                let n = self.state.select_duplicate_extras_keep_newest();
+                self.state.status_message = locale.fmt_dupes_kept_newest_status(n);
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     fn start_poller(&self, cx: &mut Context<Self>) {
@@ -202,6 +297,11 @@ impl CleanUpApp {
     }
 
     pub fn cancel_active_operation(&mut self, cx: &mut Context<Self>) {
+        if self.show_about_modal {
+            self.show_about_modal = false;
+            cx.notify();
+            return;
+        }
         if self.state.confirm_modal.is_some() {
             self.state.cancel_confirmation();
             cx.notify();
@@ -212,7 +312,7 @@ impl CleanUpApp {
         }
         if self.state.busy || self.state.smart_care_pending > 0 {
             self.state.cancel_busy();
-            self.state.status_message = "Active scan cancelled.".to_string();
+            self.state.status_message = self.state.locale.t().status_scan_cancelled.to_string();
         }
         cx.notify();
     }
@@ -244,7 +344,7 @@ impl CleanUpApp {
 
     pub fn trigger_smart_scan(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
-        self.state.begin_busy("Scanning caches & dev artifacts…");
+        self.state.begin_busy(self.state.locale.t().busy_smart_scan);
         workers::spawn_smart_scan(
             Arc::clone(&self.gate),
             self.state.config.clone(),
@@ -261,7 +361,7 @@ impl CleanUpApp {
 
     pub fn trigger_load_apps_and_orphans(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
-        self.state.begin_busy("Indexing installed apps & orphans…");
+        self.state.begin_busy(self.state.locale.t().busy_loading_apps);
         workers::spawn_load_apps_and_orphans(Arc::clone(&self.gate), cancel, self.tx.clone());
         cx.notify();
     }
@@ -277,17 +377,20 @@ impl CleanUpApp {
         if app.is_system_or_restricted {
             self.state.footprint_loading = false;
             self.state.clear_error();
-            self.state.status_message = format!(
-                "{} is protected by macOS/SIP (Uninstall & Reset disabled).",
-                app.display_name
-            );
+            self.state.status_message = self
+                .state
+                .locale
+                .fmt_status_sys_app_protected(&app.display_name);
             cx.notify();
             return;
         }
         self.state.footprint_loading = true;
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
-        self.state
-            .begin_busy(format!("Loading footprint for {}…", app.display_name));
+        self.state.begin_busy(
+            self.state
+                .locale
+                .fmt_status_loading_footprint(&app.display_name),
+        );
         workers::spawn_load_footprint(
             Arc::clone(&self.gate),
             app,
@@ -302,10 +405,9 @@ impl CleanUpApp {
     pub fn trigger_analyze_disk(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
         let root = self.state.space_root.clone();
-        self.state.begin_busy(format!(
-            "Analyzing {}…",
-            display_path(&root, Some(&self.state.home))
-        ));
+        let disp = display_path(&root, Some(&self.state.home));
+        self.state
+            .begin_busy(self.state.locale.fmt_status_analyzing(&disp));
         workers::spawn_analyze_disk(Arc::clone(&self.gate), root, cancel, self.tx.clone());
         cx.notify();
     }
@@ -313,10 +415,9 @@ impl CleanUpApp {
     pub fn trigger_large_files_scan(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
         let root = self.state.large_root.clone();
-        self.state.begin_busy(format!(
-            "Scanning large files in {}…",
-            display_path(&root, Some(&self.state.home))
-        ));
+        let disp = display_path(&root, Some(&self.state.home));
+        self.state
+            .begin_busy(self.state.locale.fmt_status_scanning_large(&disp));
         workers::spawn_large_files_scan(
             Arc::clone(&self.gate),
             root,
@@ -331,10 +432,9 @@ impl CleanUpApp {
     pub fn trigger_dupes_scan(&mut self, cx: &mut Context<Self>) {
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
         let root = self.state.dupes_root.clone();
-        self.state.begin_busy(format!(
-            "Scanning duplicates in {}…",
-            display_path(&root, Some(&self.state.home))
-        ));
+        let disp = display_path(&root, Some(&self.state.home));
+        self.state
+            .begin_busy(self.state.locale.fmt_status_scanning_dupes(&disp));
         workers::spawn_dupes_scan(
             Arc::clone(&self.gate),
             root,
@@ -414,7 +514,7 @@ impl CleanUpApp {
                     .into_iter()
                     .filter_map(|i| report.candidates.get(i).cloned())
                     .collect();
-                self.state.begin_busy("Executing Smart Cleanup…");
+                self.state.begin_busy(self.state.locale.t().busy_exec_smart);
                 workers::spawn_execute_smart_cleanup(
                     gate,
                     cfg,
@@ -432,10 +532,11 @@ impl CleanUpApp {
                 let Some(footprint) = self.state.active_footprint.clone() else {
                     return;
                 };
+                let t = self.state.locale.t();
                 self.state.begin_busy(if reset_only {
-                    "Resetting application…"
+                    t.busy_reset
                 } else {
-                    "Uninstalling application…"
+                    t.busy_uninstall
                 });
                 workers::spawn_execute_uninstall_app(
                     gate,
@@ -453,7 +554,7 @@ impl CleanUpApp {
                     .into_iter()
                     .filter_map(|i| self.state.orphans.get(i).cloned())
                     .collect();
-                self.state.begin_busy("Removing orphaned leftovers…");
+                self.state.begin_busy(self.state.locale.t().busy_orphans);
                 workers::spawn_execute_clean_orphans(
                     gate,
                     cfg,
@@ -473,7 +574,7 @@ impl CleanUpApp {
                 };
                 let path = tree.full_path(node_id);
                 let alloc = node.alloc_bytes;
-                self.state.begin_busy("Removing Space Lens directory…");
+                self.state.begin_busy(self.state.locale.t().busy_space_remove);
                 workers::spawn_execute_explicit_paths(
                     gate,
                     cfg,
@@ -497,7 +598,7 @@ impl CleanUpApp {
                             .map(|f| (f.path.clone(), f.alloc_bytes))
                     })
                     .collect();
-                self.state.begin_busy("Removing selected large files…");
+                self.state.begin_busy(self.state.locale.t().busy_large_remove);
                 workers::spawn_execute_explicit_paths(
                     gate,
                     cfg,
@@ -520,7 +621,7 @@ impl CleanUpApp {
                 else {
                     return;
                 };
-                self.state.begin_busy("Removing duplicate copies…");
+                self.state.begin_busy(self.state.locale.t().busy_dupes_remove);
                 workers::spawn_execute_trash_duplicates(
                     gate,
                     cfg,
@@ -533,11 +634,11 @@ impl CleanUpApp {
                 );
             }
             GuiAction::RestoreTransaction(tx_id) => {
-                self.state.begin_busy(format!("Restoring {tx_id}…"));
+                self.state.begin_busy(format!("{} {tx_id}…", self.state.locale.t().rs_restore_btn));
                 workers::spawn_restore_transaction(gate, cfg, home, tx_id, false, tx);
             }
             GuiAction::RunMaintenance(action) => {
-                self.state.begin_busy("Running maintenance command…");
+                self.state.begin_busy(self.state.locale.t().busy_maintenance);
                 workers::spawn_run_maintenance(action, true, tx);
             }
             GuiAction::ToggleLaunchAgent {
@@ -690,7 +791,7 @@ impl CleanUpApp {
                                     c(TEXT_SECONDARY)
                                 })
                                 .truncate()
-                                .child(section.label()),
+                                .child(self.state.locale.nav_label(section)),
                         ),
                 )
                 .child(
@@ -737,24 +838,57 @@ impl CleanUpApp {
         }
 
         // Bottom Mac Storage Assistant Mini-Card
+        let locale = self.state.locale;
+        let t = locale.t();
         let mode_pill = match self.state.delete_mode {
-            ExecutionMode::Trash => theme::pill_badge("Mode: Trash", c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
-            ExecutionMode::Permanent => {
-                theme::pill_badge("Mode: Permanent", c(TIER_RISKY), ca(TIER_RISKY_SOFT))
-            }
-            ExecutionMode::DryRun => theme::pill_badge("Mode: Dry Run", c(TIER_MOD), ca(TIER_MOD_SOFT)),
+            ExecutionMode::Trash => theme::pill_badge(
+                locale.fmt_mode_pill(ExecutionMode::Trash),
+                c(TIER_SAFE),
+                ca(TIER_SAFE_SOFT),
+            ),
+            ExecutionMode::Permanent => theme::pill_badge(
+                locale.fmt_mode_pill(ExecutionMode::Permanent),
+                c(TIER_RISKY),
+                ca(TIER_RISKY_SOFT),
+            ),
+            ExecutionMode::DryRun => theme::pill_badge(
+                locale.fmt_mode_pill(ExecutionMode::DryRun),
+                c(TIER_MOD),
+                ca(TIER_MOD_SOFT),
+            ),
         };
 
+        let lang_pill = div()
+            .id("sidebar-lang-btn")
+            .flex_none()
+            .px_2()
+            .py(px(2.))
+            .rounded_full()
+            .bg(c(BG_INPUT))
+            .border_1()
+            .border_color(ca(BORDER_SUBTLE))
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(c(TEXT_SECONDARY))
+            .cursor_pointer()
+            .hover(|s| s.border_color(ca(BORDER_STRONG)).text_color(c(TEXT_PRIMARY)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = this.state.locale.next();
+                this.set_locale(next, cx);
+            }))
+            .child(locale.short_badge());
+
         let disk_stats = self.state.disk_usage_stats();
-        let (sip_dot_color, sip_text) = match self.state.doctor_report.as_ref().and_then(|d| d.sip_enabled) {
-            Some(true) => (c(TIER_SAFE), "SIP On"),
-            Some(false) => (c(TIER_RISKY), "SIP Off"),
-            None => (c(TEXT_MUTED), "SIP …"),
-        };
+        let (sip_dot_color, sip_text) =
+            match self.state.doctor_report.as_ref().and_then(|d| d.sip_enabled) {
+                Some(true) => (c(TIER_SAFE), t.sip_on),
+                Some(false) => (c(TIER_RISKY), t.sip_off),
+                None => (c(TEXT_MUTED), t.sip_unknown),
+            };
         let (fda_dot_color, fda_text) = match self.state.doctor_report.as_ref() {
-            Some(d) if d.fda_granted => (c(TIER_SAFE), "FDA On"),
-            Some(_) => (c(TIER_MOD), "FDA Ltd"),
-            None => (c(TEXT_MUTED), "FDA …"),
+            Some(d) if d.fda_granted => (c(TIER_SAFE), t.fda_on),
+            Some(_) => (c(TIER_MOD), t.fda_ltd),
+            None => (c(TEXT_MUTED), t.fda_unknown),
         };
 
         let storage_card = div()
@@ -785,15 +919,15 @@ impl CleanUpApp {
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(TEXT_PRIMARY))
-                            .child("Macintosh HD"),
+                            .child(t.storage_title),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(c(TEXT_SECONDARY))
                             .child(match disk_stats {
-                                Some((_, free, _, _)) => format!("{} free", format_bytes(free)),
-                                None => "Probing…".to_string(),
+                                Some((_, free, _, _)) => locale.fmt_free_short(&format_bytes(free)),
+                                None => t.storage_probing.to_string(),
                             }),
                     ),
             )
@@ -875,13 +1009,17 @@ impl CleanUpApp {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(c(TEXT_PRIMARY))
-                                    .child("Open Clean Up"),
+                                    .child(t.app_name),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(c(TEXT_MUTED))
-                                    .child(format!("v{}  •  APFS Safe", env!("CARGO_PKG_VERSION"))),
+                                    .child(format!(
+                                        "v{}  •  {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        t.apfs_safe_tag
+                                    )),
                             ),
                     ),
             )
@@ -901,35 +1039,39 @@ impl CleanUpApp {
                             .flex()
                             .flex_col()
                             .gap_1p5()
-                            .child(div().flex().child(mode_pill))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(mode_pill)
+                                    .child(lang_pill),
+                            )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(c(TEXT_MUTED))
-                                    .child("⌘R refresh  •  Esc cancel"),
+                                    .child(t.shortcuts_hint),
                             ),
                     ),
             )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = self.state.locale;
+        let t = locale.t();
         let section = self.state.active_section;
         let (grad_start, grad_end) = theme::module_gradient(section);
         let sym = theme::module_symbol(section);
 
         let progress_widget = if self.state.busy {
             let detail = match &self.state.last_progress {
-                Some(p) if p.alloc_bytes > 0 => format!(
-                    "{}  {} entries • {}",
-                    self.state.busy_label,
-                    format_count(p.entries_scanned),
-                    format_bytes(p.alloc_bytes)
-                ),
-                Some(p) => format!(
-                    "{}  {} entries",
-                    self.state.busy_label,
-                    format_count(p.entries_scanned)
-                ),
+                Some(p) if p.alloc_bytes > 0 => {
+                    let b = format_bytes(p.alloc_bytes);
+                    locale.fmt_progress(&self.state.busy_label, p.entries_scanned, Some(&b))
+                }
+                Some(p) => locale.fmt_progress(&self.state.busy_label, p.entries_scanned, None),
                 None => self.state.busy_label.clone(),
             };
             div()
@@ -946,7 +1088,7 @@ impl CleanUpApp {
                         .child(detail),
                 )
                 .child(
-                    theme::button("top-cancel", "Cancel", ButtonVariant::Secondary)
+                    theme::button("top-cancel", t.common_cancel, ButtonVariant::Secondary)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_active_operation(cx);
@@ -989,14 +1131,14 @@ impl CleanUpApp {
                                     .text_base()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(c(TEXT_PRIMARY))
-                                    .child(section.label()),
+                                    .child(locale.nav_label(section)),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(c(TEXT_MUTED))
                                     .truncate()
-                                    .child(section.description()),
+                                    .child(locale.nav_description(section)),
                             ),
                     ),
             )
@@ -1008,6 +1150,8 @@ impl CleanUpApp {
         modal: &PendingConfirmation,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.state.locale;
+        let t = locale.t();
         let is_perm = modal.is_permanent();
         let (badge_fg, badge_bg) = match modal.action {
             GuiAction::RestoreTransaction(_) => (c(ACCENT_BLUE), ca(0x3b82f626)),
@@ -1018,12 +1162,12 @@ impl CleanUpApp {
         };
 
         let confirm_label = match modal.action {
-            GuiAction::RestoreTransaction(_) => "Restore Transaction",
-            GuiAction::RunMaintenance(_) => "Run Command",
-            GuiAction::ToggleLaunchAgent { enable: true, .. } => "Enable",
-            GuiAction::ToggleLaunchAgent { enable: false, .. } => "Disable",
-            _ if is_perm => "Delete Permanently",
-            _ => "Move to Trash",
+            GuiAction::RestoreTransaction(_) => t.confirm_restore_btn,
+            GuiAction::RunMaintenance(_) => t.confirm_run_cmd_btn,
+            GuiAction::ToggleLaunchAgent { enable: true, .. } => t.common_enable,
+            GuiAction::ToggleLaunchAgent { enable: false, .. } => t.common_disable,
+            _ if is_perm => t.confirm_delete_perm_btn,
+            _ => t.confirm_move_trash_btn,
         };
         let confirm_variant = match modal.action {
             GuiAction::ToggleLaunchAgent { enable: false, .. } => ButtonVariant::Danger,
@@ -1055,7 +1199,11 @@ impl CleanUpApp {
                             .text_color(c(TEXT_PRIMARY))
                             .child(modal.title.clone()),
                     )
-                    .child(theme::pill_badge(modal.mode_badge(), badge_fg, badge_bg)),
+                    .child(theme::pill_badge(
+                        locale.fmt_confirm_mode_badge(&modal.action, modal.mode),
+                        badge_fg,
+                        badge_bg,
+                    )),
             )
             .child(
                 div()
@@ -1078,7 +1226,11 @@ impl CleanUpApp {
                             .text_xs()
                             .text_color(c(TEXT_PRIMARY))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!("Items: {}", format_count(modal.item_count as u64))),
+                            .child(format!(
+                                "{}: {}",
+                                t.confirm_items,
+                                format_count(modal.item_count as u64)
+                            )),
                     )
                     .when(modal.total_alloc_bytes > 0, |el| {
                         el.child(
@@ -1087,7 +1239,8 @@ impl CleanUpApp {
                                 .text_color(c(TEXT_PRIMARY))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(format!(
-                                    "Size: {} (APFS)",
+                                    "{}: {}",
+                                    t.confirm_size_apfs,
                                     format_bytes(modal.total_alloc_bytes)
                                 )),
                         )
@@ -1119,13 +1272,8 @@ impl CleanUpApp {
                         .w_full()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!(
-                            "… and {} more",
-                            format_plural(
-                                (modal.item_count - modal.preview_paths.len()) as u64,
-                                "item",
-                                "items"
-                            )
+                        .child(locale.fmt_and_more_items(
+                            (modal.item_count - modal.preview_paths.len()) as u64,
                         )),
                 );
             }
@@ -1142,7 +1290,7 @@ impl CleanUpApp {
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TIER_RISKY))
-                    .child("Permanent Delete bypasses Trash and cannot be undone."),
+                    .child(t.confirm_perm_warning),
             );
         }
         if modal.has_snapshots {
@@ -1154,7 +1302,7 @@ impl CleanUpApp {
                     .bg(ca(TIER_MOD_SOFT))
                     .text_xs()
                     .text_color(c(TIER_MOD))
-                    .child("Local APFS snapshots exist; space may remain Purgeable until thinned."),
+                    .child(t.confirm_snapshot_warning),
             );
         }
 
@@ -1167,7 +1315,7 @@ impl CleanUpApp {
                 .justify_end()
                 .gap_2p5()
                 .child(
-                    theme::button("modal-cancel", "Cancel (Esc)", ButtonVariant::Secondary)
+                    theme::button("modal-cancel", t.confirm_cancel_esc, ButtonVariant::Secondary)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.cancel_confirmation();
                             cx.notify();
@@ -1204,6 +1352,107 @@ impl CleanUpApp {
                     .child(card),
             )
     }
+
+    fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.state.locale.t();
+        let card = theme::glass_card()
+            .w(px(440.))
+            .border_color(ca(BORDER_STRONG))
+            .p_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .child(theme::smart_care_orb(
+                64.,
+                false,
+                GRAD_SMART_CARE.0,
+                GRAD_SMART_CARE.1,
+                "",
+                "",
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(t.app_name),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_xs()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!(
+                        "v{}  •  {}",
+                        env!("CARGO_PKG_VERSION"),
+                        t.about_tagline
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_md()
+                    .bg(c(BG_INPUT))
+                    .border_1()
+                    .border_color(ca(BORDER_SUBTLE))
+                    .text_xs()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(t.about_safety_note),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_xs()
+                    .text_color(c(TEXT_MUTED))
+                    .child(t.about_languages_note),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2p5()
+                    .child(
+                        theme::button("about-github", t.about_open_github, ButtonVariant::Secondary)
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://github.com/qjx12388/open-clean-up");
+                            }),
+                    )
+                    .child(
+                        theme::button("about-close", t.common_close, ButtonVariant::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_about_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        div()
+            .id("about-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(ca(BG_BACKDROP))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_about_modal = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("about-card-stop")
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(card),
+            )
+    }
 }
 
 impl Render for CleanUpApp {
@@ -1218,8 +1467,10 @@ impl Render for CleanUpApp {
             NavSection::RestoreSafety => views::restore_safety::render(self, cx).into_any_element(),
         };
 
+        let t = self.state.locale.t();
         let error_banner = self.state.error_banner.clone();
         let modal = self.state.confirm_modal.clone();
+        let show_about = self.show_about_modal;
 
         let status_footer = div()
             .h(px(30.))
@@ -1246,7 +1497,7 @@ impl Render for CleanUpApp {
                     .flex_none()
                     .text_xs()
                     .text_color(c(GRAD_RESTORE_SAFETY.0))
-                    .child("Safe APFS Mode • I1–I12 Active"),
+                    .child(t.footer_safe_mode),
             );
 
         div()
@@ -1254,6 +1505,79 @@ impl Render for CleanUpApp {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &Quit, _, cx: &mut Context<Self>| {
                 cx.quit();
+            }))
+            .on_action(cx.listener(|this, _: &AboutApp, _, cx| {
+                this.show_about_modal = true;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SetLocaleEn, _, cx| {
+                this.set_locale(Locale::En, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetLocaleZhCn, _, cx| {
+                this.set_locale(Locale::ZhCn, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetLocaleJa, _, cx| {
+                this.set_locale(Locale::Ja, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetLocaleKo, _, cx| {
+                this.set_locale(Locale::Ko, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetLocaleEs, _, cx| {
+                this.set_locale(Locale::Es, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunSmartCare, window, cx| {
+                this.navigate(NavSection::SmartCare, window, cx);
+                if !this.state.busy {
+                    this.trigger_smart_care_scan(cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, _| {
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|this, _: &SetModeTrash, _, cx| {
+                this.set_delete_mode_and_sync_menu(ExecutionMode::Trash, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetModePermanent, _, cx| {
+                this.set_delete_mode_and_sync_menu(ExecutionMode::Permanent, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditCut, _, cx| {
+                if this.app_search_focused && !this.state.app_search.is_empty() {
+                    let val = std::mem::take(&mut this.state.app_search);
+                    cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
+                    this.state.status_message = this.state.locale.fmt_status_copied(&val);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditCopy, _, cx| {
+                if let Some(val) = this.active_copy_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
+                    this.state.status_message = this.state.locale.fmt_status_copied(&val);
+                } else {
+                    this.state.status_message =
+                        this.state.locale.t().status_nothing_to_copy.to_string();
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &EditPaste, _, cx| {
+                if this.app_search_focused
+                    && let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !cleaned.is_empty() {
+                        this.state.app_search.push_str(&cleaned);
+                        this.state.status_message =
+                            this.state.locale.t().status_clipboard_pasted.to_string();
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditSelectAll, _, cx| {
+                this.handle_edit_select_all(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunDiagnostics, window, cx| {
+                this.navigate(NavSection::RestoreSafety, window, cx);
+                this.trigger_run_doctor(cx);
             }))
             .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
                 window.minimize_window();
@@ -1340,7 +1664,7 @@ impl Render for CleanUpApp {
                                         .child(msg),
                                 )
                                 .child(
-                                    theme::button("err-dismiss", "Dismiss", ButtonVariant::Secondary)
+                                    theme::button("err-dismiss", t.common_dismiss, ButtonVariant::Secondary)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.state.clear_error();
                                             cx.notify();
@@ -1359,24 +1683,146 @@ impl Render for CleanUpApp {
                     )
                     .child(status_footer),
             )
+            .when(show_about, |el| el.child(self.render_about_modal(cx)))
             .when_some(modal, |el, m| el.child(self.render_confirm_modal(&m, cx)))
     }
 }
 
-/// Bind native macOS keyboard shortcuts (`⌘1`–`⌘7`, `⌘R`, `Esc`, `⌘M`, `⌃⌘F`, `⌘Q`) on the GPUI `App`.
+/// Build the full localized native macOS menu bar (`App`, `File`, `Edit`, `View`, `Window`, `Help`).
+pub fn build_menus(locale: Locale, delete_mode: ExecutionMode) -> Vec<Menu> {
+    let t = locale.t();
+    let lang_items = vec![
+        MenuItem::action(
+            Locale::fmt_menu_check(Locale::En.native_name(), locale == Locale::En),
+            SetLocaleEn,
+        ),
+        MenuItem::action(
+            Locale::fmt_menu_check(Locale::ZhCn.native_name(), locale == Locale::ZhCn),
+            SetLocaleZhCn,
+        ),
+        MenuItem::action(
+            Locale::fmt_menu_check(Locale::Ja.native_name(), locale == Locale::Ja),
+            SetLocaleJa,
+        ),
+        MenuItem::action(
+            Locale::fmt_menu_check(Locale::Ko.native_name(), locale == Locale::Ko),
+            SetLocaleKo,
+        ),
+        MenuItem::action(
+            Locale::fmt_menu_check(Locale::Es.native_name(), locale == Locale::Es),
+            SetLocaleEs,
+        ),
+    ];
+
+    vec![
+        Menu {
+            name: t.app_name.into(),
+            items: vec![
+                MenuItem::action(t.menu_about, AboutApp),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: t.menu_language.into(),
+                    items: lang_items,
+                }),
+                MenuItem::separator(),
+                MenuItem::os_submenu(t.menu_services, SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action(t.menu_hide, HideApp),
+                MenuItem::action(t.menu_hide_others, HideOthers),
+                MenuItem::action(t.menu_show_all, ShowAllApps),
+                MenuItem::separator(),
+                MenuItem::action(t.menu_quit, Quit),
+            ],
+        },
+        Menu {
+            name: t.menu_file.into(),
+            items: vec![
+                MenuItem::action(t.menu_run_smart_care, RunSmartCare),
+                MenuItem::action(t.menu_refresh, RefreshCurrent),
+                MenuItem::action(t.menu_cancel_scan, CancelActive),
+                MenuItem::separator(),
+                MenuItem::action(
+                    Locale::fmt_menu_check(t.menu_mode_trash, delete_mode == ExecutionMode::Trash),
+                    SetModeTrash,
+                ),
+                MenuItem::action(
+                    Locale::fmt_menu_check(
+                        t.menu_mode_permanent,
+                        delete_mode == ExecutionMode::Permanent,
+                    ),
+                    SetModePermanent,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(t.menu_show_main_window, ShowMainWindow),
+                MenuItem::action(t.menu_close_window, CloseWindow),
+            ],
+        },
+        Menu {
+            name: t.menu_edit.into(),
+            items: vec![
+                MenuItem::os_action(t.menu_cut, EditCut, OsAction::Cut),
+                MenuItem::os_action(t.menu_copy, EditCopy, OsAction::Copy),
+                MenuItem::os_action(t.menu_paste, EditPaste, OsAction::Paste),
+                MenuItem::os_action(t.menu_select_all, EditSelectAll, OsAction::SelectAll),
+            ],
+        },
+        Menu {
+            name: t.menu_view.into(),
+            items: vec![
+                MenuItem::action(locale.nav_label(NavSection::SmartCare), Nav1),
+                MenuItem::action(locale.nav_label(NavSection::Cleanup), Nav2),
+                MenuItem::action(locale.nav_label(NavSection::Performance), Nav3),
+                MenuItem::action(locale.nav_label(NavSection::Applications), Nav4),
+                MenuItem::action(locale.nav_label(NavSection::MyClutter), Nav5),
+                MenuItem::action(locale.nav_label(NavSection::SpaceLens), Nav6),
+                MenuItem::action(locale.nav_label(NavSection::RestoreSafety), Nav7),
+                MenuItem::separator(),
+                MenuItem::action(t.menu_toggle_fullscreen, ToggleFullScreen),
+            ],
+        },
+        Menu {
+            name: t.menu_window.into(),
+            items: vec![
+                MenuItem::action(t.menu_minimize, MinimizeWindow),
+                MenuItem::action(t.menu_zoom, ZoomWindow),
+            ],
+        },
+        Menu {
+            name: t.menu_help.into(),
+            items: vec![
+                MenuItem::action(t.menu_github, OpenGitHub),
+                MenuItem::action(t.menu_report_issue, OpenIssues),
+                MenuItem::separator(),
+                MenuItem::action(t.menu_run_doctor, RunDiagnostics),
+            ],
+        },
+    ]
+}
+
+/// Bind native macOS keyboard shortcuts globally (`None` context so GPUI displays key
+/// equivalents inside the native menu bar) plus `Esc` inside `CleanUpApp`.
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new("cmd-q", Quit, None),
+        gpui::KeyBinding::new("cmd-h", HideApp, None),
+        gpui::KeyBinding::new("alt-cmd-h", HideOthers, None),
+        gpui::KeyBinding::new("shift-cmd-s", RunSmartCare, None),
+        gpui::KeyBinding::new("cmd-r", RefreshCurrent, None),
+        gpui::KeyBinding::new("cmd-.", CancelActive, None),
+        gpui::KeyBinding::new("cmd-w", CloseWindow, None),
+        gpui::KeyBinding::new("cmd-x", EditCut, None),
+        gpui::KeyBinding::new("cmd-c", EditCopy, None),
+        gpui::KeyBinding::new("cmd-v", EditPaste, None),
+        gpui::KeyBinding::new("cmd-a", EditSelectAll, None),
+        gpui::KeyBinding::new("cmd-1", Nav1, None),
+        gpui::KeyBinding::new("cmd-2", Nav2, None),
+        gpui::KeyBinding::new("cmd-3", Nav3, None),
+        gpui::KeyBinding::new("cmd-4", Nav4, None),
+        gpui::KeyBinding::new("cmd-5", Nav5, None),
+        gpui::KeyBinding::new("cmd-6", Nav6, None),
+        gpui::KeyBinding::new("cmd-7", Nav7, None),
         gpui::KeyBinding::new("cmd-m", MinimizeWindow, None),
         gpui::KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
-        gpui::KeyBinding::new("cmd-1", Nav1, Some("CleanUpApp")),
-        gpui::KeyBinding::new("cmd-2", Nav2, Some("CleanUpApp")),
-        gpui::KeyBinding::new("cmd-3", Nav3, Some("CleanUpApp")),
-        gpui::KeyBinding::new("cmd-4", Nav4, Some("CleanUpApp")),
-        gpui::KeyBinding::new("cmd-5", Nav5, Some("CleanUpApp")),
-        gpui::KeyBinding::new("cmd-6", Nav6, Some("CleanUpApp")),
-        gpui::KeyBinding::new("cmd-7", Nav7, Some("CleanUpApp")),
-        gpui::KeyBinding::new("cmd-r", RefreshCurrent, Some("CleanUpApp")),
         gpui::KeyBinding::new("escape", CancelActive, Some("CleanUpApp")),
     ]);
 }

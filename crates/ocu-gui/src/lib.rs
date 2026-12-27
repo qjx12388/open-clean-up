@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod bubble_layout;
+pub mod i18n;
 pub mod state;
 pub mod theme;
 pub mod views;

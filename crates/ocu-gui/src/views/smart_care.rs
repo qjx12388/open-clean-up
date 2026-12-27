@@ -1,7 +1,7 @@
 //! View 1: Smart Care unified hero scanner and 5-tile interactive dashboard grid.
 
 use crate::app::CleanUpApp;
-use crate::state::{AppsSubTab, NavSection, format_bytes, format_count, format_plural};
+use crate::state::{AppsSubTab, NavSection, format_bytes};
 use crate::theme::{
     self, BORDER_SUBTLE, ButtonVariant, GRAD_APPLICATIONS, GRAD_CLEANUP, GRAD_MY_CLUTTER,
     GRAD_PERFORMANCE, GRAD_RESTORE_SAFETY, GRAD_SMART_CARE, GRAD_SPACE_LENS, TEXT_MUTED,
@@ -15,6 +15,8 @@ use ocu_safety::SafetyTier;
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let busy = state.busy;
     let trash_mode = state.delete_mode == ExecutionMode::Trash;
 
@@ -75,60 +77,55 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     let orb_title = if busy {
         "…"
     } else if state.smart_care_has_run || state.smart_report.is_some() {
-        "READY"
+        t.sc_orb_ready
     } else {
-        "SCAN"
+        t.sc_orb_scan
     };
     let orb_sub = if busy {
-        "Scanning"
+        t.sc_orb_scanning
     } else if safe_bytes > 0 {
-        "Safe Junk"
+        t.sc_orb_safe_junk
     } else {
-        "APFS Safe"
+        t.sc_orb_apfs_safe
     };
 
     let hero_headline = if busy {
-        "Scanning your Mac safely…"
+        t.sc_hero_scanning
     } else if state.smart_care_has_run || state.smart_report.is_some() {
         if safe_bytes > 0 {
-            "Your Mac is ready for a safe cleanup"
+            t.sc_hero_ready_junk
         } else {
-            "Your Mac looks clean and healthy"
+            t.sc_hero_ready_clean
         }
     } else {
-        "Keep your Mac fast, clean, and verifiable"
+        t.sc_hero_idle
     };
 
     let hero_sub = if busy {
-        let trimmed = state
-            .busy_label
-            .trim_end_matches('…')
-            .trim_end_matches("...");
-        format!("{trimmed} — dataless iCloud downloads disabled (I1 active).")
+        locale.fmt_smart_care_busy_sub(&state.busy_label)
     } else if state.smart_care_has_run || state.smart_report.is_some() {
-        format!(
-            "{} found across {} safe item(s) ({} total candidates). Every deletion defaults to Trash with RENAME_EXCL audit restore.",
-            format_bytes(safe_bytes),
-            format_count(safe_count as u64),
-            format_count(total_cand_count as u64)
+        locale.fmt_smart_care_hero_sub_done(
+            &format_bytes(safe_bytes),
+            safe_count as u64,
+            total_cand_count as u64,
         )
     } else {
-        "Run a unified read-only scan across Cleanup, Applications, Performance, and System Health. Nothing is ever deleted automatically.".to_string()
+        t.sc_hero_idle_sub.to_string()
     };
 
     let scan_cta = if busy {
         theme::gradient_button(
             "sc-scan-btn",
-            "Scanning…",
+            t.common_scanning,
             GRAD_SMART_CARE.0,
             GRAD_SMART_CARE.1,
             false,
         )
     } else {
         let label = if state.smart_care_has_run || state.smart_report.is_some() {
-            "Scan Again"
+            t.common_scan_again
         } else {
-            "Scan"
+            t.common_scan
         };
         theme::gradient_button(
             "sc-scan-btn",
@@ -178,12 +175,12 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                         .items_center()
                         .gap_2()
                         .child(theme::pill_badge(
-                            "SMART CARE",
+                            t.sc_pill_smart_care,
                             c(GRAD_SMART_CARE.0),
                             c(GRAD_SMART_CARE.0).opacity(0.16),
                         ))
                         .child(theme::pill_badge(
-                            "I1–I12 VERIFIED",
+                            t.sc_pill_verified,
                             c(TIER_SAFE),
                             ca(TIER_SAFE_SOFT),
                         )),
@@ -215,7 +212,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     // 5-tile interactive dashboard grid (3 top + 2 bottom)
     let tile_cleanup = dash_tile(
         "sc-tile-cleanup",
-        "Cleanup",
+        locale.nav_label(NavSection::Cleanup),
         "◎",
         GRAD_CLEANUP,
         if state.smart_report.is_some() {
@@ -224,14 +221,11 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
             "—".to_string()
         },
         if state.smart_report.is_some() {
-            format!(
-                "{} safe item(s) ready for Trash",
-                format_count(safe_count as u64)
-            )
+            locale.fmt_tile_cleanup_sub(safe_count as u64)
         } else {
-            "Caches, dev artifacts & browser junk".to_string()
+            t.sc_tile_cleanup_idle.to_string()
         },
-        "Review",
+        t.common_review,
     )
     .on_click(cx.listener(|this, _, window, cx| {
         this.navigate(NavSection::Cleanup, window, cx);
@@ -239,30 +233,26 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
 
     let tile_apps = dash_tile(
         "sc-tile-apps",
-        "Applications",
+        locale.nav_label(NavSection::Applications),
         "❖",
         GRAD_APPLICATIONS,
         if apps_count > 0 || orphans_count > 0 {
             if orphans_count > 0 {
-                format_plural(orphans_count as u64, "orphan", "orphans")
+                locale.fmt_orphans(orphans_count as u64)
             } else {
-                format_plural(apps_count as u64, "app", "apps")
+                locale.fmt_apps(apps_count as u64)
             }
         } else {
             "—".to_string()
         },
         if orphans_count > 0 {
-            format!(
-                "{} apps indexed  •  {} leftover",
-                format_count(apps_count as u64),
-                format_bytes(orphans_bytes)
-            )
+            locale.fmt_tile_apps_sub(apps_count as u64, Some(&format_bytes(orphans_bytes)))
         } else if apps_count > 0 {
-            format!("{} apps indexed • zero orphans", format_count(apps_count as u64))
+            locale.fmt_tile_apps_sub(apps_count as u64, None)
         } else {
-            "Full footprints & orphaned leftovers".to_string()
+            t.sc_tile_apps_idle.to_string()
         },
-        "Review",
+        t.common_review,
     )
     .on_click(cx.listener(move |this, _, window, cx| {
         this.state.apps_sub_tab = if orphans_count > 0 {
@@ -275,16 +265,12 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
 
     let tile_perf = dash_tile(
         "sc-tile-perf",
-        "Performance",
+        locale.nav_label(NavSection::Performance),
         "⚡",
         GRAD_PERFORMANCE,
-        format_plural(user_non_apple_agents as u64, "user agent", "user agents"),
-        format!(
-            "{} total LaunchAgents  •  {}",
-            format_count(state.launch_agents.len() as u64),
-            format_plural(snapshot_count as u64, "local snapshot", "local snapshots")
-        ),
-        "Review",
+        locale.fmt_user_agents(user_non_apple_agents as u64),
+        locale.fmt_tile_perf_sub(state.launch_agents.len() as u64, snapshot_count as u64),
+        t.common_review,
     )
     .on_click(cx.listener(|this, _, window, cx| {
         this.navigate(NavSection::Performance, window, cx);
@@ -293,24 +279,20 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     let clutter_scanned = !state.large_files.is_empty() || state.dupes_report.is_some();
     let tile_clutter = dash_tile(
         "sc-tile-clutter",
-        "My Clutter",
+        locale.nav_label(NavSection::MyClutter),
         "◈",
         GRAD_MY_CLUTTER,
         if clutter_scanned {
             format_bytes(large_bytes.saturating_add(dup_bytes))
         } else {
-            "Scan Clutter".to_string()
+            t.sc_tile_clutter_cta_idle.to_string()
         },
         if clutter_scanned {
-            format!(
-                "{} • {} dup group(s)",
-                format_plural(large_count as u64, "large file", "large files"),
-                format_count(dup_groups as u64)
-            )
+            locale.fmt_tile_clutter_sub(large_count as u64, dup_groups as u64)
         } else {
-            "Large & old files + BLAKE3 duplicate finder".to_string()
+            t.sc_tile_clutter_idle.to_string()
         },
-        "Review",
+        t.common_review,
     )
     .on_click(cx.listener(|this, _, window, cx| {
         this.navigate(NavSection::MyClutter, window, cx);
@@ -352,7 +334,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(c(TEXT_PRIMARY))
-                                .child("System Health"),
+                                .child(t.sc_tile_health_title),
                         ),
                 )
                 .child(
@@ -360,7 +342,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(c(GRAD_RESTORE_SAFETY.0))
-                        .child("Details →"),
+                        .child(t.common_details),
                 ),
         )
         .child(
@@ -370,14 +352,14 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .items_center()
                 .gap_1p5()
                 .child(match sip_ok {
-                    Some(true) => theme::pill_badge("SIP ON", c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
-                    Some(false) => theme::pill_badge("SIP OFF", c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
-                    None => theme::pill_badge("SIP …", c(TEXT_MUTED), c(TEXT_MUTED).opacity(0.18)),
+                    Some(true) => theme::pill_badge(t.sip_on, c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
+                    Some(false) => theme::pill_badge(t.sip_off, c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
+                    None => theme::pill_badge(t.sip_unknown, c(TEXT_MUTED), c(TEXT_MUTED).opacity(0.18)),
                 })
                 .child(if fda_ok {
-                    theme::pill_badge("FDA GRANTED", c(TIER_SAFE), ca(TIER_SAFE_SOFT))
+                    theme::pill_badge(t.sc_fda_granted, c(TIER_SAFE), ca(TIER_SAFE_SOFT))
                 } else {
-                    theme::pill_badge("FDA LIMITED", c(TIER_MOD), ca(TIER_MOD_SOFT))
+                    theme::pill_badge(t.sc_fda_limited, c(TIER_MOD), ca(TIER_MOD_SOFT))
                 })
                 .child(theme::pill_badge("I1–I12", c(GRAD_SPACE_LENS.0), c(GRAD_SPACE_LENS.0).opacity(0.16))),
         );
@@ -392,11 +374,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                     .w_full()
                     .text_xs()
                     .text_color(c(TEXT_SECONDARY))
-                    .child(format!(
-                        "{} strict free of {}",
-                        format_bytes(free),
-                        format_bytes(total)
-                    )),
+                    .child(locale.fmt_free_of(&format_bytes(free), &format_bytes(total))),
             )
             .child(theme::gradient_bar(
                 used_ratio,
@@ -408,7 +386,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
             .w_full()
             .text_xs()
             .text_color(c(TEXT_MUTED))
-            .child("Probing APFS volume stats…"),
+            .child(t.sc_probing_volume),
     });
 
     let top_row = div()
@@ -431,9 +409,9 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
     // Bottom quick-action bar
     let can_quick_clean = !busy && safe_count > 0;
     let quick_clean_label = if safe_bytes > 0 {
-        format!("Clean Safe Junk ({})", format_bytes(safe_bytes))
+        locale.fmt_smart_care_clean_cta(Some(&format_bytes(safe_bytes)))
     } else {
-        "Clean Safe Junk".to_string()
+        locale.fmt_smart_care_clean_cta(None)
     };
 
     let quick_clean_btn = if can_quick_clean {
@@ -483,13 +461,9 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .text_color(c(TEXT_SECONDARY))
                 .truncate()
                 .child(if safe_count > 0 {
-                    format!(
-                        "{} safe item(s) ready — opens Cancel-default confirmation modal.",
-                        format_count(safe_count as u64)
-                    )
+                    locale.fmt_smart_care_action_ready(safe_count as u64)
                 } else {
-                    "All cleanup actions default to Move to Trash with RENAME_EXCL audit undo."
-                        .to_string()
+                    t.sc_action_idle.to_string()
                 }),
         )
         .child(
@@ -499,7 +473,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .gap_2()
                 .flex_none()
                 .child(
-                    theme::button("sc-bar-lens", "Open Space Lens", ButtonVariant::Secondary)
+                    theme::button("sc-bar-lens", t.sc_open_space_lens, ButtonVariant::Secondary)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.navigate(NavSection::SpaceLens, window, cx);
                         })),

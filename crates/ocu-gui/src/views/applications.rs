@@ -1,9 +1,7 @@
 //! View 4: Applications (filter chips, search, full footprint, Uninstall/Reset) & Orphaned Leftovers.
 
 use crate::app::CleanUpApp;
-use crate::state::{
-    AppsFilter, AppsSubTab, display_path, footprint_kind_label, format_bytes, format_plural,
-};
+use crate::state::{AppsFilter, AppsSubTab, display_path, format_bytes};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE,
     ButtonVariant, GRAD_APPLICATIONS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD,
@@ -15,6 +13,8 @@ use ocu_safety::SafetyTier;
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let is_apps = state.apps_sub_tab == AppsSubTab::InstalledApps;
 
     // Segmented sub-tab switcher
@@ -35,7 +35,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .gap(px(2.))
                 .child(sub_tab_btn(
                     "sub-apps",
-                    format!("Installed Apps ({})", state.installed_apps.len()),
+                    format!("{} ({})", t.apps_tab_installed, state.installed_apps.len()),
                     is_apps,
                     cx.listener(|this, _, window, cx| {
                         this.app_search_focused = false;
@@ -46,7 +46,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 ))
                 .child(sub_tab_btn(
                     "sub-orphans",
-                    format!("Orphans ({})", state.orphans.len()),
+                    format!("{} ({})", t.apps_tab_orphans, state.orphans.len()),
                     !is_apps,
                     cx.listener(|this, _, window, cx| {
                         this.app_search_focused = false;
@@ -57,11 +57,11 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 )),
         )
         .child(if state.busy {
-            theme::button("apps-refreshing", "Refreshing…", ButtonVariant::Disabled)
+            theme::button("apps-refreshing", t.common_refreshing, ButtonVariant::Disabled)
         } else {
             theme::button(
                 "apps-refresh",
-                "Refresh Apps & Orphans",
+                t.apps_refresh_both,
                 ButtonVariant::Secondary,
             )
             .on_click(cx.listener(|this, _, _, cx| {
@@ -122,18 +122,19 @@ fn sub_tab_btn(
 
 fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let filtered = state.filtered_app_indices();
     let search_focused = app.app_search_focused;
 
     let mut filter_row = div().flex().flex_wrap().items_center().gap_1p5();
     for (i, &flt) in AppsFilter::ALL.iter().enumerate() {
         filter_row = filter_row.child(
-            theme::filter_chip(("apps-flt", i), flt.label(), state.apps_filter == flt).on_click(
-                cx.listener(move |this, _, _, cx| {
+            theme::filter_chip(("apps-flt", i), locale.apps_filter(flt), state.apps_filter == flt)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.apps_filter = flt;
                     cx.notify();
-                }),
-            ),
+                })),
         );
     }
 
@@ -170,9 +171,9 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                 }))
                 .child(if state.app_search.is_empty() {
                     if search_focused {
-                        "Type to filter apps by name or bundle ID…|".to_string()
+                        t.apps_search_placeholder_active.to_string()
                     } else {
-                        "Click to filter apps by name or bundle ID…".to_string()
+                        t.apps_search_placeholder.to_string()
                     }
                 } else if search_focused {
                     format!("{}|", state.app_search)
@@ -182,7 +183,7 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
         )
         .when(!state.app_search.is_empty(), |el| {
             el.child(
-                theme::button("app-search-clear", "Clear", ButtonVariant::Secondary).on_click(
+                theme::button("app-search-clear", t.common_clear, ButtonVariant::Secondary).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.state.app_search.clear();
                         cx.notify();
@@ -193,20 +194,16 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
 
     let app_list = if state.installed_apps.is_empty() {
         if state.busy {
-            theme::empty_state(
-                "Indexing installed applications…",
-                "Inspecting Info.plist and Mach-O Team IDs without crawling bundle sizes.",
-                None,
-            )
-            .into_any_element()
+            theme::empty_state(t.apps_empty_loading_t, t.apps_empty_loading_s, None)
+                .into_any_element()
         } else {
             theme::empty_state(
-                "No applications loaded yet",
-                "Click Refresh Apps & Orphans to index /Applications and ~/Applications.",
+                t.apps_empty_idle_t,
+                t.apps_empty_idle_s,
                 Some(
                     theme::gradient_button(
                         "apps-empty-load",
-                        "Index Apps",
+                        t.apps_index_btn,
                         GRAD_APPLICATIONS.0,
                         GRAD_APPLICATIONS.1,
                         true,
@@ -221,16 +218,8 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
         }
     } else if filtered.is_empty() {
         theme::empty_state(
-            "No matching applications",
-            if state.app_search.is_empty() {
-                format!("No applications match the \"{}\" filter.", state.apps_filter.label())
-            } else {
-                format!(
-                    "No installed apps match \"{}\" ({}).",
-                    state.app_search,
-                    state.apps_filter.label()
-                )
-            },
+            t.apps_empty_nomatch_t,
+            locale.fmt_apps_no_match(&state.app_search, locale.apps_filter(state.apps_filter)),
             None,
         )
         .into_any_element()
@@ -363,13 +352,11 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
 
 fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let Some(selected_app) = state.selected_app_ref() else {
-        return theme::empty_state(
-            "Select an application",
-            "Click an app to lazily inspect its macOS caches, preferences, containers, and Team-ID shared data.",
-            None,
-        )
-        .into_any_element();
+        return theme::empty_state(t.apps_select_prompt_t, t.apps_select_prompt_s, None)
+            .into_any_element();
     };
 
     let can_modify = !selected_app.is_system_or_restricted
@@ -403,7 +390,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .child(selected_app.display_name.clone()),
                 )
                 .child(
-                    theme::button("app-reveal", "Reveal", ButtonVariant::Secondary).on_click({
+                    theme::button("app-reveal", t.common_reveal, ButtonVariant::Secondary).on_click({
                         let path = selected_app.path.clone();
                         cx.listener(move |this, _, _, cx| {
                             if let Err(err) = workers::reveal_in_finder(&path) {
@@ -426,9 +413,10 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
                         .child(format!(
-                            "Bundle: {}",
+                            "{}: {}",
+                            t.apps_bundle_lbl,
                             if selected_app.bundle_id.is_empty() {
-                                "none"
+                                t.common_none
                             } else {
                                 &selected_app.bundle_id
                             }
@@ -440,8 +428,9 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
                         .child(format!(
-                            "Team: {}  •  v{}",
-                            selected_app.team_id.as_deref().unwrap_or("none"),
+                            "{}: {}  •  v{}",
+                            t.apps_team_lbl,
+                            selected_app.team_id.as_deref().unwrap_or(t.common_none),
                             selected_app.version.as_deref().unwrap_or("?")
                         )),
                 ),
@@ -456,7 +445,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .bg(ca(0xf43f5e24))
                 .text_xs()
                 .text_color(c(TIER_RISKY))
-                .child("System or SIP-restricted app — Uninstall & Reset are disabled."),
+                .child(t.apps_sys_warning),
         );
     } else if selected_app.is_running {
         card = card.child(
@@ -467,7 +456,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .bg(ca(TIER_MOD_SOFT))
                 .text_xs()
                 .text_color(c(TIER_MOD))
-                .child("Application is currently running — quit it before uninstalling or resetting."),
+                .child(t.apps_running_warning),
         );
     }
 
@@ -488,7 +477,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .text_center()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child("Computing full Library footprint & Team-ID Group Container ref-counts…"),
+                        .child(t.apps_loading_fp),
                 ),
         );
     } else if let Some(fp) = state
@@ -519,9 +508,10 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
                         .child(format!(
-                            "Bundle: {}  •  {}",
+                            "{}: {}  •  {}",
+                            t.apps_bundle_lbl,
                             format_bytes(fp.app.app_bytes),
-                            format_plural(fp.items.len() as u64, "item", "items")
+                            locale.fmt_items(fp.items.len() as u64)
                         )),
                 )
                 .child(
@@ -529,7 +519,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c(TIER_SAFE))
-                        .child(format!("{} deletable", format_bytes(fp.deletable_alloc_bytes))),
+                        .child(locale.fmt_app_deletable(&format_bytes(fp.deletable_alloc_bytes))),
                 ),
         );
 
@@ -567,7 +557,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                                     .gap_2()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(theme::tier_pill(item.tier))
+                                    .child(theme::tier_pill_i18n(item.tier, locale))
                                     .child(
                                         div()
                                             .flex()
@@ -579,7 +569,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                                                     .text_xs()
                                                     .text_color(c(TEXT_PRIMARY))
                                                     .truncate()
-                                                    .child(footprint_kind_label(item.kind)),
+                                                    .child(locale.footprint_kind(item.kind)),
                                             )
                                             .child(
                                                 div()
@@ -621,9 +611,8 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                     .border_color(c(TIER_SAFE).opacity(0.35))
                     .text_xs()
                     .text_color(c(TIER_SAFE))
-                    .child(format!(
-                        "Preserving {} shared <TeamID>.* Group Container(s) used by sibling apps.",
-                        fp.shared_group_containers_kept.len()
+                    .child(locale.fmt_shared_containers_kept(
+                        fp.shared_group_containers_kept.len(),
                     )),
             );
         }
@@ -632,7 +621,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
     }
 
     let reset_btn = if can_modify {
-        theme::button("app-reset", "Reset App", ButtonVariant::Secondary).on_click(cx.listener(
+        theme::button("app-reset", t.apps_reset_btn, ButtonVariant::Secondary).on_click(cx.listener(
             |this, _, _, cx| {
                 if let Err(err) = this.state.stage_uninstall_app_confirmation(true) {
                     this.state.error_banner = Some(err.to_string());
@@ -641,11 +630,11 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
             },
         ))
     } else {
-        theme::button("app-reset", "Reset App", ButtonVariant::Disabled)
+        theme::button("app-reset", t.apps_reset_btn, ButtonVariant::Disabled)
     };
 
     let uninstall_btn = if can_modify {
-        theme::button("app-uninstall", "Uninstall App", ButtonVariant::Danger).on_click(
+        theme::button("app-uninstall", t.apps_uninstall_btn, ButtonVariant::Danger).on_click(
             cx.listener(|this, _, _, cx| {
                 if let Err(err) = this.state.stage_uninstall_app_confirmation(false) {
                     this.state.error_banner = Some(err.to_string());
@@ -654,7 +643,7 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
             }),
         )
     } else {
-        theme::button("app-uninstall", "Uninstall App", ButtonVariant::Disabled)
+        theme::button("app-uninstall", t.apps_uninstall_btn, ButtonVariant::Disabled)
     };
 
     card = card.child(
@@ -674,16 +663,13 @@ fn render_app_footprint_pane(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
 
 fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let selected_indices = state.selected_orphan_indices();
     let selected_bytes = state.selected_orphan_alloc_bytes();
 
     let list_el = if state.orphans.is_empty() {
-        theme::empty_state(
-            "No orphaned leftovers found",
-            "Refresh Apps & Orphans to scan ~/Library for reverse-DNS leftovers from uninstalled apps.",
-            None,
-        )
-        .into_any_element()
+        theme::empty_state(t.apps_orphans_empty_t, t.apps_orphans_empty_s, None).into_any_element()
     } else {
         let mut scroll = div()
             .id("orphans-scroll")
@@ -735,7 +721,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                             .min_w_0()
                             .flex_1()
                             .child(theme::checkbox(checked, !orphan.gate_deletable))
-                            .child(theme::tier_pill(tier))
+                            .child(theme::tier_pill_i18n(tier, locale))
                             .child(
                                 div()
                                     .flex()
@@ -757,7 +743,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                                             .truncate()
                                             .child(format!(
                                                 "{}  •  {}",
-                                                footprint_kind_label(orphan.location_kind),
+                                                locale.footprint_kind(orphan.location_kind),
                                                 display_path(&orphan.path, Some(&state.home))
                                             )),
                                     ),
@@ -779,7 +765,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                             .child(
                                 theme::button(
                                     ("orphan-reveal", idx),
-                                    "Reveal",
+                                    t.common_reveal,
                                     ButtonVariant::Secondary,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -800,7 +786,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
     let clean_btn = if can_clean {
         theme::button(
             "orphans-clean",
-            format!("Clean Selected Orphans ({})", selected_indices.len()),
+            locale.fmt_clean_orphans_btn(selected_indices.len()),
             ButtonVariant::Danger,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -812,7 +798,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
     } else {
         theme::button(
             "orphans-clean",
-            "Clean Selected Orphans",
+            locale.fmt_clean_orphans_btn(0),
             ButtonVariant::Disabled,
         )
     };
@@ -831,7 +817,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                 .child(
                     theme::button(
                         "orphans-sel-all",
-                        "Select All Deletable",
+                        t.apps_select_all_del,
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -840,7 +826,7 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                     })),
                 )
                 .child(
-                    theme::button("orphans-clear", "Clear", ButtonVariant::Secondary).on_click(
+                    theme::button("orphans-clear", t.common_clear, ButtonVariant::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.state.clear_orphan_selection();
                             cx.notify();
@@ -851,10 +837,10 @@ fn render_orphans(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoEl
                     div()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!(
-                            "{} selected ({})",
+                        .child(locale.fmt_selected_bytes(
                             selected_indices.len(),
-                            format_bytes(selected_bytes)
+                            &format_bytes(selected_bytes),
+                            false,
                         )),
                 ),
         )

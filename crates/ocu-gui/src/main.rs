@@ -1,16 +1,66 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    App, Application, Bounds, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
-    WindowOptions, point, prelude::*, px, size,
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
+    size,
 };
 use ocu_core::config::{AppConfig, config_path};
+use ocu_core::executor::ExecutionMode;
 use ocu_gui::app::{
-    CleanUpApp, MinimizeWindow, Quit, ToggleFullScreen, ZoomWindow, register_key_bindings,
+    CleanUpApp, HideApp, HideOthers, OpenGitHub, OpenIssues, Quit, ShowAllApps, ShowMainWindow,
+    build_menus, register_key_bindings,
 };
+use ocu_gui::i18n::Locale;
 use ocu_gui::workers::init_live_safety_gate;
+use ocu_safety::SafetyGate;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
 use tracing::Level;
+
+const REPO_URL: &str = "https://github.com/qjx12388/open-clean-up";
+const ISSUES_URL: &str = "https://github.com/qjx12388/open-clean-up/issues";
+
+fn resolve_locale(config: &AppConfig) -> Locale {
+    config
+        .language
+        .as_deref()
+        .and_then(Locale::from_code)
+        .unwrap_or_else(Locale::detect_system)
+}
+
+fn open_main_window(
+    home: PathBuf,
+    fallback_config: AppConfig,
+    gate: Arc<RwLock<SafetyGate>>,
+    cx: &mut App,
+) {
+    let config = AppConfig::load_default().unwrap_or(fallback_config);
+    let locale = resolve_locale(&config);
+    cx.set_menus(build_menus(locale, ExecutionMode::Trash));
+
+    let bounds = Bounds::centered(None, size(px(1140.), px(740.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(880.), px(560.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Open Clean Up".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(14.))),
+        }),
+        ..Default::default()
+    };
+
+    if let Err(err) = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| CleanUpApp::new(home, config, gate, locale, window, cx))
+    }) {
+        eprintln!("open-clean-up-gui: ERROR — failed to open main window: {err}");
+        cx.quit();
+        return;
+    }
+
+    cx.activate(true);
+}
 
 fn main() -> ExitCode {
     // Mandatory Startup Sequence (Invariant I1):
@@ -65,53 +115,44 @@ fn main() -> ExitCode {
         }
     };
 
-    Application::new().run(move |cx: &mut App| {
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        register_key_bindings(cx);
-        cx.set_menus(vec![
-            Menu {
-                name: "Open Clean Up".into(),
-                items: vec![
-                    MenuItem::os_submenu("Services", SystemMenuType::Services),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Open Clean Up", Quit),
-                ],
-            },
-            Menu {
-                name: "Window".into(),
-                items: vec![
-                    MenuItem::action("Minimize", MinimizeWindow),
-                    MenuItem::action("Zoom", ZoomWindow),
-                    MenuItem::separator(),
-                    MenuItem::action("Toggle Full Screen", ToggleFullScreen),
-                ],
-            },
-        ]);
-
-        let bounds = Bounds::centered(None, size(px(1140.), px(740.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(880.), px(560.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Open Clean Up".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(14.))),
-            }),
-            ..Default::default()
-        };
-
-        let home_clone = home.clone();
-        let config_clone = config.clone();
-        let gate_clone = std::sync::Arc::clone(&gate);
-        if let Err(err) = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| CleanUpApp::new(home_clone, config_clone, gate_clone, window, cx))
-        }) {
-            eprintln!("open-clean-up-gui: ERROR — failed to open main window: {err}");
-            cx.quit();
-            return;
+    let app = Application::new();
+    let reopen_home = home.clone();
+    let reopen_cfg = config.clone();
+    let reopen_gate = Arc::clone(&gate);
+    app.on_reopen(move |cx: &mut App| {
+        if cx.windows().is_empty() {
+            open_main_window(
+                reopen_home.clone(),
+                reopen_cfg.clone(),
+                Arc::clone(&reopen_gate),
+                cx,
+            );
+        } else {
+            cx.activate(true);
         }
+    });
 
-        cx.activate(true);
+    app.run(move |cx: &mut App| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &HideApp, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &OpenGitHub, cx| cx.open_url(REPO_URL));
+        cx.on_action(|_: &OpenIssues, cx| cx.open_url(ISSUES_URL));
+
+        let show_home = home.clone();
+        let show_cfg = config.clone();
+        let show_gate = Arc::clone(&gate);
+        cx.on_action(move |_: &ShowMainWindow, cx| {
+            if cx.windows().is_empty() {
+                open_main_window(show_home.clone(), show_cfg.clone(), Arc::clone(&show_gate), cx);
+            } else {
+                cx.activate(true);
+            }
+        });
+
+        register_key_bindings(cx);
+        open_main_window(home, config, gate, cx);
     });
 
     ExitCode::SUCCESS

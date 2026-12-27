@@ -1,6 +1,7 @@
 //! Pure GPUI-independent application state, selection invariants, confirmation staging,
 //! and display formatters for the `open-clean-up` macOS desktop GUI.
 
+use crate::i18n::Locale;
 use crate::workers::WorkerMessage;
 use ocu_core::analyzer::{DirNode, DiskTree, FileCandidate};
 use ocu_core::apps::{AppFootprint, FootprintKind, InstalledApp, OrphanEntry};
@@ -285,6 +286,7 @@ pub enum RefreshHint {
 pub struct GuiState {
     pub home: PathBuf,
     pub config: AppConfig,
+    pub locale: Locale,
     pub active_section: NavSection,
     pub busy: bool,
     pub busy_label: String,
@@ -362,6 +364,11 @@ impl GuiState {
     /// - `smart_max_tier` defaults to [`SafetyTier::Safe`].
     /// - All selections start empty and `confirm_modal` starts `None`.
     pub fn new(home: PathBuf, config: AppConfig) -> Self {
+        let locale = config
+            .language
+            .as_deref()
+            .and_then(Locale::from_code)
+            .unwrap_or(Locale::En);
         let large_min_mb = config.default_min_large_mb.max(1);
         Self {
             space_root: home.clone(),
@@ -369,10 +376,11 @@ impl GuiState {
             dupes_root: home.clone(),
             home,
             config,
+            locale,
             active_section: NavSection::SmartCare,
             busy: false,
             busy_label: String::new(),
-            status_message: "Ready. Run Smart Care or pick a module (all deletions default to Trash).".to_string(),
+            status_message: locale.t().status_ready.to_string(),
             error_banner: None,
             last_progress: None,
 
@@ -435,12 +443,18 @@ impl GuiState {
         self.error_banner = None;
     }
 
+    /// Update the active display language in memory (caller persists to `config.toml` and rebuilds menus).
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+    }
+
     /// Begin a coordinated multi-task Smart Care scan that remains busy until all `pending_tasks`
     /// sub-scans complete.
     pub fn begin_smart_care(&mut self, pending_tasks: usize) {
         self.smart_care_pending = pending_tasks;
         if pending_tasks > 0 {
-            self.begin_busy("Running Smart Care scan…");
+            let label = self.locale.t().busy_smart_care;
+            self.begin_busy(label);
         } else {
             self.smart_care_has_run = true;
         }
@@ -1056,7 +1070,7 @@ impl GuiState {
     /// Dismiss any staged confirmation modal without performing mutations.
     pub fn cancel_confirmation(&mut self) {
         if self.confirm_modal.take().is_some() {
-            self.status_message = "Action cancelled.".to_string();
+            self.status_message = self.locale.t().status_cancelled.to_string();
         }
     }
 
@@ -1107,24 +1121,15 @@ impl GuiState {
             .filter_map(|&idx| report.candidates.get(idx).map(|c| c.path.clone()))
             .collect();
 
-        let verb = match self.delete_mode {
-            ExecutionMode::DryRun => "Simulate cleaning",
-            ExecutionMode::Trash => "Move to Trash",
-            ExecutionMode::Permanent => "Permanently delete",
-        };
-        let mut summary = format!(
-            "{verb} {} item(s) totaling {} (APFS allocated).",
+        let summary = self.locale.fmt_confirm_summary_smart(
+            self.delete_mode,
             eligible.len(),
-            format_bytes(total_alloc_bytes)
+            &format_bytes(total_alloc_bytes),
+            skipped_perm_only,
         );
-        if skipped_perm_only > 0 {
-            summary.push_str(&format!(
-                " Skipping {skipped_perm_only} permanent-only item(s) in Trash mode."
-            ));
-        }
 
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!("Confirm Smart Cleanup ({})", mode_display(self.delete_mode)),
+            title: self.locale.fmt_confirm_title_smart(self.delete_mode),
             summary,
             mode: self.delete_mode,
             item_count: eligible.len(),
@@ -1183,22 +1188,18 @@ impl GuiState {
             .take(MAX_CONFIRM_PREVIEW_PATHS)
             .map(|i| i.path.clone())
             .collect();
-        let verb = if reset_only { "Reset" } else { "Uninstall" };
-        let mut summary = format!(
-            "{verb} {} ({} deletable footprint item(s), {}).",
-            app.display_name,
+        let summary = self.locale.fmt_confirm_app_summary(
+            reset_only,
+            &app.display_name,
             deletable.len(),
-            format_bytes(total_alloc_bytes)
+            &format_bytes(total_alloc_bytes),
+            footprint.shared_group_containers_kept.len(),
         );
-        if !footprint.shared_group_containers_kept.is_empty() {
-            summary.push_str(&format!(
-                " Keeping {} shared Team-ID Group Container(s).",
-                footprint.shared_group_containers_kept.len()
-            ));
-        }
 
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!("{verb} {} ({})", app.display_name, mode_display(self.delete_mode)),
+            title: self
+                .locale
+                .fmt_confirm_app_title(reset_only, &app.display_name, self.delete_mode),
             summary,
             mode: self.delete_mode,
             item_count: deletable.len(),
@@ -1446,12 +1447,13 @@ impl GuiState {
         }
 
         let enable = item.disabled;
-        let verb = if enable { "Enable" } else { "Disable" };
         let cmd = preview_toggle_launch_agent(&item.label, &item.plist_path, enable);
-        let summary = format!("{verb} user LaunchAgent `{}`. Command: `{cmd}`", item.label);
+        let summary = self
+            .locale
+            .fmt_confirm_toggle_agent_summary(enable, &item.label, &cmd);
 
         self.confirm_modal = Some(PendingConfirmation {
-            title: format!("{verb} LaunchAgent"),
+            title: self.locale.fmt_confirm_toggle_agent_title(enable),
             summary,
             mode: ExecutionMode::Trash,
             item_count: 1,
@@ -1499,9 +1501,12 @@ impl GuiState {
                         self.smart_report = Some(report);
                         self.sync_smart_focus();
                         if !self.busy {
-                            self.status_message = format!(
-                                "Smart Scan found {cands} candidate(s) ({}) in {elapsed} ms (skipped: {running} running, {perms} permission).",
-                                format_bytes(bytes)
+                            self.status_message = self.locale.fmt_status_smart_scan_done(
+                                cands,
+                                &format_bytes(bytes),
+                                elapsed,
+                                running,
+                                perms,
                             );
                         }
                     }
@@ -1529,9 +1534,8 @@ impl GuiState {
                         self.footprint_loading = false;
                         self.orphan_selected.clear();
                         if !self.busy {
-                            self.status_message = format!(
-                                "Indexed {app_count} installed app(s) and {orphan_count} orphaned leftover(s)."
-                            );
+                            self.status_message =
+                                self.locale.fmt_status_apps_loaded(app_count, orphan_count);
                         }
                     }
                     Err(err) => {
@@ -1597,11 +1601,10 @@ impl GuiState {
                         self.current_dir_id = 0;
                         self.space_selected_node = first_child;
                         if !self.busy {
-                            self.status_message = format!(
-                                "Analyzed {} across {} directories in {} ms.",
-                                format_bytes(total),
-                                format_count(dirs as u64),
-                                format_count(elapsed)
+                            self.status_message = self.locale.fmt_status_disk_analyzed(
+                                &format_bytes(total),
+                                dirs as u64,
+                                elapsed,
                             );
                         }
                     }
@@ -1627,10 +1630,9 @@ impl GuiState {
                         self.large_files = files;
                         self.large_selected.clear();
                         if !self.busy {
-                            self.status_message = format!(
-                                "Found {count} large file(s) totaling {}.",
-                                format_bytes(total)
-                            );
+                            self.status_message = self
+                                .locale
+                                .fmt_status_large_done(count, &format_bytes(total));
                         }
                     }
                     Err(err) => {
@@ -1655,9 +1657,11 @@ impl GuiState {
                         self.dupes_selected.clear();
                         self.dupes_report = Some(report);
                         if !self.busy {
-                            self.status_message = format!(
-                                "Found {groups} duplicate group(s) ({extra} extra copy/copies, {} reclaimable) in {elapsed} ms.",
-                                format_bytes(reclaim)
+                            self.status_message = self.locale.fmt_status_dupes_done(
+                                groups,
+                                extra,
+                                &format_bytes(reclaim),
+                                elapsed,
                             );
                         }
                     }
@@ -1750,8 +1754,7 @@ impl GuiState {
                             self.selected_tx_records.clear();
                         }
                         if !self.busy {
-                            self.status_message =
-                                format!("Loaded {count} audit transaction(s).");
+                            self.status_message = self.locale.fmt_status_tx_loaded(count);
                         }
                     }
                     Err(err) => {
@@ -1807,11 +1810,12 @@ impl GuiState {
                 match res {
                     Ok(report) => {
                         let snaps = report.local_snapshots.len();
-                        let fda = if report.fda_granted { "granted" } else { "not granted" };
                         if !self.busy {
-                            self.status_message = format!(
-                                "Doctor complete: macOS {} ({}), FDA {fda}, {snaps} local snapshot(s).",
-                                report.macos_version, report.arch
+                            self.status_message = self.locale.fmt_status_doctor_done(
+                                &report.macos_version,
+                                &report.arch,
+                                report.fda_granted,
+                                snaps,
                             );
                         }
                         self.doctor_report = Some(report);
@@ -1831,8 +1835,7 @@ impl GuiState {
                         let count = agents.len();
                         self.launch_agents = agents;
                         if !self.busy {
-                            self.status_message =
-                                format!("Loaded {} LaunchAgent(s).", format_count(count as u64));
+                            self.status_message = self.locale.fmt_status_agents_loaded(count);
                         }
                     }
                     Err(err) => {

@@ -1,9 +1,8 @@
 //! View 5: My Clutter — segmented Large & Old Files (sortable) and 4-stage BLAKE3 Duplicates.
 
 use crate::app::CleanUpApp;
-use crate::state::{
-    ClutterSubTab, LargeSortOrder, display_path, format_bytes, format_unix_age,
-};
+use crate::i18n::RootKey;
+use crate::state::{ClutterSubTab, LargeSortOrder, display_path, format_bytes};
 use crate::theme::{
     self, BG_CARD, BG_CARD_HOVER, BG_INPUT, BORDER_SUBTLE, ButtonVariant, GRAD_MY_CLUTTER,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_RISKY, TIER_SAFE,
@@ -16,6 +15,8 @@ use ocu_sys::constants::EF_MAY_SHARE_BLOCKS;
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let is_large = state.clutter_sub_tab == ClutterSubTab::LargeFiles;
 
     let large_bytes: u64 = state
@@ -45,10 +46,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .gap(px(2.))
                 .child(sub_tab_btn(
                     "clutter-sub-large",
-                    format!(
-                        "Large & Old Files ({})",
-                        state.large_files.len()
-                    ),
+                    format!("{} ({})", t.clutter_tab_large, state.large_files.len()),
                     is_large,
                     cx.listener(|this, _, _, cx| {
                         this.state.clutter_sub_tab = ClutterSubTab::LargeFiles;
@@ -58,7 +56,8 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 .child(sub_tab_btn(
                     "clutter-sub-dupes",
                     format!(
-                        "Duplicates ({})",
+                        "{} ({})",
+                        t.clutter_tab_dupes,
                         state
                             .dupes_report
                             .as_ref()
@@ -73,10 +72,7 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                 )),
         )
         .child(theme::pill_badge(
-            format!(
-                "Reclaimable: {}",
-                format_bytes(if is_large { large_bytes } else { dup_bytes })
-            ),
+            locale.fmt_reclaimable(&format_bytes(if is_large { large_bytes } else { dup_bytes })),
             c(GRAD_MY_CLUTTER.0),
             c(GRAD_MY_CLUTTER.0).opacity(0.16),
         ));
@@ -134,11 +130,13 @@ fn sub_tab_btn(
 
 fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let roots = [
-        ("Downloads", state.home.join("Downloads")),
-        ("Caches", state.home.join("Library/Caches")),
-        ("Developer", state.home.join("Library/Developer")),
-        ("Home", state.home.clone()),
+        (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
+        (locale.root_label(RootKey::Caches), state.home.join("Library/Caches")),
+        (locale.root_label(RootKey::Developer), state.home.join("Library/Developer")),
+        (locale.root_label(RootKey::Home), state.home.clone()),
     ];
 
     let mut root_pills = div().flex().flex_wrap().items_center().gap_1p5();
@@ -157,7 +155,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
     let scan_btn = if state.busy {
         theme::gradient_button(
             "lg-scanning",
-            "Scanning…",
+            t.common_scanning,
             GRAD_MY_CLUTTER.0,
             GRAD_MY_CLUTTER.1,
             false,
@@ -165,7 +163,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
     } else {
         theme::gradient_button(
             "lg-scan",
-            "Scan Large Files",
+            t.clutter_scan_large,
             GRAD_MY_CLUTTER.0,
             GRAD_MY_CLUTTER.1,
             true,
@@ -180,7 +178,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
         .flex()
         .items_center()
         .gap_1p5()
-        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Min Size:"));
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child(t.clutter_min_size));
     for (i, &(mb, label)) in size_options.iter().enumerate() {
         let active = state.large_min_mb == mb;
         size_row = size_row.child(
@@ -194,7 +192,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
     }
 
     let age_options = [
-        (None, "Any Age"),
+        (None, t.clutter_any_age),
         (Some(30u64), "30d+"),
         (Some(90), "90d+"),
         (Some(180), "180d+"),
@@ -203,7 +201,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
         .flex()
         .items_center()
         .gap_1p5()
-        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Age:"));
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child(t.clutter_age));
     for (i, &(days, label)) in age_options.iter().enumerate() {
         let active = state.large_older_days == days;
         age_row = age_row.child(
@@ -220,15 +218,14 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
         .flex()
         .items_center()
         .gap_1p5()
-        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Sort:"));
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child(t.clutter_sort));
     for (i, &ord) in LargeSortOrder::ALL.iter().enumerate() {
         sort_row = sort_row.child(
-            theme::filter_chip(("lg-sort", i), ord.label(), state.large_sort == ord).on_click(
-                cx.listener(move |this, _, _, cx| {
+            theme::filter_chip(("lg-sort", i), locale.large_sort(ord), state.large_sort == ord)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.large_sort = ord;
                     cx.notify();
-                }),
-            ),
+                })),
         );
     }
 
@@ -268,19 +265,11 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
 
     let list = if state.large_files.is_empty() {
         if state.busy {
-            theme::empty_state(
-                "Scanning for large & old files…",
-                "Using bounded O(K × threads) min-heaps with zero dataless downloads.",
-                None,
-            )
-            .into_any_element()
+            theme::empty_state(t.clutter_large_loading_t, t.clutter_large_loading_s, None)
+                .into_any_element()
         } else {
-            theme::empty_state(
-                "No large file results yet",
-                "Choose a root, minimum size, and optional age filter, then click Scan Large Files.",
-                None,
-            )
-            .into_any_element()
+            theme::empty_state(t.clutter_large_idle_t, t.clutter_large_idle_s, None)
+                .into_any_element()
         }
     } else {
         let mut scroll = div()
@@ -378,7 +367,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
                                     .w(px(64.))
                                     .text_xs()
                                     .text_color(c(TEXT_SECONDARY))
-                                    .child(format_unix_age(file.mtime_secs)),
+                                    .child(locale.fmt_unix_age(file.mtime_secs)),
                             )
                             .child(
                                 div()
@@ -389,7 +378,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
                                     .child(format_bytes(file.alloc_bytes)),
                             )
                             .child(
-                                theme::button(("lg-rev", idx), "Reveal", ButtonVariant::Secondary)
+                                theme::button(("lg-rev", idx), t.common_reveal, ButtonVariant::Secondary)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if let Err(err) = workers::reveal_in_finder(&reveal_path) {
@@ -407,12 +396,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
     let selected = state.selected_large_indices();
     let selected_bytes = state.selected_large_alloc_bytes();
     let is_perm = state.delete_mode == ExecutionMode::Permanent;
-    let action_label = match (is_perm, selected.is_empty()) {
-        (true, true) => "Delete Selected Permanently".to_string(),
-        (true, false) => format!("Delete Selected Permanently ({})", selected.len()),
-        (false, true) => "Move Selected to Trash".to_string(),
-        (false, false) => format!("Move Selected to Trash ({})", selected.len()),
-    };
+    let action_label = locale.fmt_remove_selected_btn(is_perm, selected.len());
     let action_btn = if !state.busy && !selected.is_empty() {
         let (s, e) = if is_perm {
             (TIER_RISKY, 0xe11d48)
@@ -449,7 +433,7 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
                 .items_center()
                 .gap_2()
                 .child(
-                    theme::button("lg-clear", "Clear", ButtonVariant::Secondary).on_click(
+                    theme::button("lg-clear", t.common_clear, ButtonVariant::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.state.clear_large_selection();
                             cx.notify();
@@ -460,10 +444,10 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
                     div()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!(
-                            "{} selected ({})",
+                        .child(locale.fmt_selected_bytes(
                             selected.len(),
-                            format_bytes(selected_bytes)
+                            &format_bytes(selected_bytes),
+                            false,
                         )),
                 ),
         )
@@ -482,11 +466,13 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
 
 fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let roots = [
-        ("Downloads", state.home.join("Downloads")),
-        ("Caches", state.home.join("Library/Caches")),
-        ("Developer", state.home.join("Library/Developer")),
-        ("Home", state.home.clone()),
+        (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
+        (locale.root_label(RootKey::Caches), state.home.join("Library/Caches")),
+        (locale.root_label(RootKey::Developer), state.home.join("Library/Developer")),
+        (locale.root_label(RootKey::Home), state.home.clone()),
     ];
 
     let mut root_pills = div().flex().flex_wrap().items_center().gap_1p5();
@@ -507,7 +493,7 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
         .flex()
         .items_center()
         .gap_1p5()
-        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Min Size:"));
+        .child(div().text_xs().text_color(c(TEXT_MUTED)).child(t.clutter_min_size));
     for (i, &(mb, label)) in size_options.iter().enumerate() {
         let active = state.dupes_min_mb == mb;
         size_row = size_row.child(
@@ -523,7 +509,7 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
     let scan_btn = if state.busy {
         theme::gradient_button(
             "dp-scanning",
-            "Scanning…",
+            t.common_scanning,
             GRAD_MY_CLUTTER.0,
             GRAD_MY_CLUTTER.1,
             false,
@@ -531,7 +517,7 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
     } else {
         theme::gradient_button(
             "dp-scan",
-            "Scan Duplicates",
+            t.clutter_scan_dupes,
             GRAD_MY_CLUTTER.0,
             GRAD_MY_CLUTTER.1,
             true,
@@ -559,12 +545,8 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
 
     let list = if let Some(report) = &state.dupes_report {
         if report.groups.is_empty() {
-            theme::empty_state(
-                "No duplicate files found",
-                "All examined files have unique content hashes (hardlinks and dataless cloud files are excluded).",
-                None,
-            )
-            .into_any_element()
+            theme::empty_state(t.clutter_dupes_empty_t, t.clutter_dupes_empty_s, None)
+                .into_any_element()
         } else {
             let mut scroll = div()
                 .id("dupes-scroll")
@@ -602,11 +584,11 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(c(GRAD_MY_CLUTTER.0))
-                                            .child(format!("Group {}  •  {short_hash}", g_idx + 1)),
+                                            .child(locale.fmt_dup_group_header(g_idx, short_hash)),
                                     )
                                     .when(group.has_shared_clones, |el| {
                                         el.child(theme::pill_badge(
-                                            "APFS CLONE",
+                                            t.clutter_apfs_clone,
                                             c(TIER_MOD),
                                             ca(TIER_MOD_SOFT),
                                         ))
@@ -616,10 +598,9 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                                 div()
                                     .text_xs()
                                     .text_color(c(TEXT_SECONDARY))
-                                    .child(format!(
-                                        "{} each  •  {} reclaimable",
-                                        format_bytes(group.size_bytes),
-                                        format_bytes(group.reclaimable_bytes)
+                                    .child(locale.fmt_dup_group_meta(
+                                        &format_bytes(group.size_bytes),
+                                        &format_bytes(group.reclaimable_bytes),
                                     )),
                             ),
                     );
@@ -645,8 +626,7 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if is_last_remaining {
                                     this.state.status_message =
-                                        "At least 1 copy must be kept in every duplicate group."
-                                            .to_string();
+                                        locale.t().clutter_last_copy_msg.to_string();
                                 } else if let Err(err) =
                                     this.state.toggle_duplicate(g_idx, f_idx)
                                 {
@@ -668,7 +648,7 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                                     .child(theme::checkbox(checked, is_last_remaining))
                                     .when(is_last_remaining, |el| {
                                         el.child(theme::pill_badge(
-                                            "KEEP",
+                                            t.clutter_keep,
                                             c(TIER_SAFE),
                                             ca(TIER_SAFE_SOFT),
                                         ))
@@ -689,7 +669,7 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                                             div()
                                                 .text_xs()
                                                 .text_color(c(TIER_MOD))
-                                                .child("(clone)"),
+                                                .child(t.clutter_clone_tag),
                                         )
                                     }),
                             )
@@ -703,10 +683,10 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                                         div()
                                             .text_xs()
                                             .text_color(c(TEXT_MUTED))
-                                            .child(format_unix_age(file.mtime_secs)),
+                                            .child(locale.fmt_unix_age(file.mtime_secs)),
                                     )
                                     .child(
-                                        theme::button(rev_id, "Reveal", ButtonVariant::Secondary)
+                                        theme::button(rev_id, t.common_reveal, ButtonVariant::Secondary)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 if let Err(err) =
@@ -726,30 +706,17 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
             scroll.into_any_element()
         }
     } else if state.busy {
-        theme::empty_state(
-            "Running 4-stage BLAKE3 duplicate scan…",
-            "Size bucket → 4 KiB head/tail F_NOCACHE → 128 KiB full hash → APFS clone check.",
-            None,
-        )
-        .into_any_element()
+        theme::empty_state(t.clutter_dupes_loading_t, t.clutter_dupes_loading_s, None)
+            .into_any_element()
     } else {
-        theme::empty_state(
-            "No duplicate scan results yet",
-            "Choose a folder and minimum file size, then click Scan Duplicates (always keeps >= 1 copy).",
-            None,
-        )
-        .into_any_element()
+        theme::empty_state(t.clutter_dupes_idle_t, t.clutter_dupes_idle_s, None)
+            .into_any_element()
     };
 
     let selected = state.selected_dupes_pairs();
     let selected_bytes = state.selected_dupes_alloc_bytes();
     let is_perm = state.delete_mode == ExecutionMode::Permanent;
-    let action_label = match (is_perm, selected.is_empty()) {
-        (true, true) => "Delete Selected Permanently".to_string(),
-        (true, false) => format!("Delete Selected Permanently ({})", selected.len()),
-        (false, true) => "Move Selected to Trash".to_string(),
-        (false, false) => format!("Move Selected to Trash ({})", selected.len()),
-    };
+    let action_label = locale.fmt_remove_selected_btn(is_perm, selected.len());
     let action_btn = if !state.busy && !selected.is_empty() {
         let (s, e) = if is_perm {
             (TIER_RISKY, 0xe11d48)
@@ -781,20 +748,18 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
     let keep_newest_btn = if has_dupes {
         theme::button(
             "dp-keep-newest",
-            "Select Extras (Keep Newest)",
+            t.clutter_keep_newest,
             ButtonVariant::Secondary,
         )
         .on_click(cx.listener(|this, _, _, cx| {
             let n = this.state.select_duplicate_extras_keep_newest();
-            this.state.status_message = format!(
-                "Selected {n} older duplicate copy/copies while keeping the newest copy per group."
-            );
+            this.state.status_message = this.state.locale.fmt_dupes_kept_newest_status(n);
             cx.notify();
         }))
     } else {
         theme::button(
             "dp-keep-newest",
-            "Select Extras (Keep Newest)",
+            t.clutter_keep_newest,
             ButtonVariant::Disabled,
         )
     };
@@ -812,7 +777,7 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                 .gap_2()
                 .child(keep_newest_btn)
                 .child(
-                    theme::button("dp-clear", "Clear", ButtonVariant::Secondary).on_click(
+                    theme::button("dp-clear", t.common_clear, ButtonVariant::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.state.clear_dupes_selection();
                             cx.notify();
@@ -823,10 +788,10 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
                     div()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!(
-                            "{} selected (~{})",
+                        .child(locale.fmt_selected_bytes(
                             selected.len(),
-                            format_bytes(selected_bytes)
+                            &format_bytes(selected_bytes),
+                            true,
                         )),
                 ),
         )

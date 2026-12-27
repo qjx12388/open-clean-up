@@ -1,7 +1,7 @@
 //! View 7: Restore & Safety — Audit Journal (`RENAME_EXCL`), APFS Disk Capacity bar, and Doctor.
 
 use crate::app::CleanUpApp;
-use crate::state::{display_path, format_bytes, format_plural, format_timestamp};
+use crate::state::{display_path, format_bytes, format_timestamp};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE, ButtonVariant,
     GRAD_RESTORE_SAFETY, GRAD_SPACE_LENS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD,
@@ -27,6 +27,8 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
 
 fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let selected_tx_id = state.selected_tx.clone();
     let can_restore = !state.busy
         && selected_tx_id.as_deref().is_some_and(|id| {
@@ -50,14 +52,14 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c(TEXT_PRIMARY))
-                        .child("Audit Journal & Safe Restore"),
+                        .child(t.rs_audit_title),
                 )
                 .child(
                     div()
                         .w_full()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .child("Restores trashed items atomically via RENAME_EXCL (never overwrites existing files)."),
+                        .child(t.rs_audit_sub),
                 ),
         )
         .child(
@@ -66,7 +68,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 .items_center()
                 .gap_2()
                 .child(
-                    theme::button("tx-refresh", "Refresh", ButtonVariant::Secondary).on_click(
+                    theme::button("tx-refresh", t.common_refresh, ButtonVariant::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.trigger_load_transactions(cx);
                         }),
@@ -76,7 +78,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                     let tx_id = selected_tx_id.clone().unwrap_or_default();
                     theme::gradient_button(
                         "tx-restore",
-                        "Restore Transaction",
+                        t.rs_restore_btn,
                         GRAD_RESTORE_SAFETY.0,
                         GRAD_RESTORE_SAFETY.1,
                         true,
@@ -93,7 +95,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 } else {
                     theme::gradient_button(
                         "tx-restore",
-                        "Restore Transaction",
+                        t.rs_restore_btn,
                         GRAD_RESTORE_SAFETY.0,
                         GRAD_RESTORE_SAFETY.1,
                         false,
@@ -108,7 +110,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
             .bg(c(BG_INPUT))
             .text_xs()
             .text_color(c(TEXT_SECONDARY))
-            .child("No audit transactions recorded yet. Move-to-Trash operations log JSONL records here.")
+            .child(t.rs_empty_tx)
             .into_any_element()
     } else {
         let mut rows = div().flex().flex_col().gap_1();
@@ -174,7 +176,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                             .gap_2()
                             .flex_none()
                             .child(theme::pill_badge(
-                                format!("{} restorable", tx.restorable_count),
+                                locale.fmt_tx_restorable(tx.restorable_count),
                                 if tx.restorable_count > 0 {
                                     c(TIER_SAFE)
                                 } else {
@@ -222,10 +224,7 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_SECONDARY))
-                    .child(format!(
-                        "Records preview ({} total)",
-                        state.selected_tx_records.len()
-                    )),
+                    .child(locale.fmt_tx_records_title(state.selected_tx_records.len())),
             );
         for rec in state.selected_tx_records.iter().take(12) {
             preview = preview.child(
@@ -261,13 +260,8 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
                 div()
                     .text_xs()
                     .text_color(c(TEXT_MUTED))
-                    .child(format!(
-                        "… and {} more",
-                        format_plural(
-                            (state.selected_tx_records.len() - 12) as u64,
-                            "record",
-                            "records"
-                        )
+                    .child(locale.fmt_and_more_records(
+                        (state.selected_tx_records.len() - 12) as u64,
                     )),
             );
         }
@@ -279,6 +273,8 @@ fn render_audit_restore_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> 
 
 fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::Div {
     let state = &app.state;
+    let locale = state.locale;
+    let t = locale.t();
     let disk_stats = state.disk_usage_stats();
 
     let mut card = theme::glass_card()
@@ -296,10 +292,10 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c(TEXT_PRIMARY))
-                        .child("System Health & APFS Storage"),
+                        .child(t.rs_doctor_title),
                 )
                 .child(
-                    theme::button("doc-run", "Re-run Doctor", ButtonVariant::Secondary).on_click(
+                    theme::button("doc-run", t.rs_rerun_doctor, ButtonVariant::Secondary).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.trigger_run_doctor(cx);
                         }),
@@ -309,14 +305,14 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
 
     if let Some(doc) = &state.doctor_report {
         let fda_badge = if doc.fda_granted {
-            theme::pill_badge("FDA GRANTED", c(TIER_SAFE), ca(TIER_SAFE_SOFT))
+            theme::pill_badge(t.sc_fda_granted, c(TIER_SAFE), ca(TIER_SAFE_SOFT))
         } else {
-            theme::pill_badge("FDA LIMITED", c(TIER_MOD), ca(TIER_MOD_SOFT))
+            theme::pill_badge(t.sc_fda_limited, c(TIER_MOD), ca(TIER_MOD_SOFT))
         };
         let sip_badge = match doc.sip_enabled {
-            Some(true) => theme::pill_badge("SIP ON", c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
-            Some(false) => theme::pill_badge("SIP OFF", c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
-            None => theme::pill_badge("SIP ?", c(TEXT_MUTED), ca(0x64748b2b)),
+            Some(true) => theme::pill_badge(t.sip_on, c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
+            Some(false) => theme::pill_badge(t.sip_off, c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
+            None => theme::pill_badge(t.sip_unknown, c(TEXT_MUTED), ca(0x64748b2b)),
         };
 
         card = card.child(div().flex().items_center().gap_2().child(sip_badge).child(fda_badge));
@@ -352,13 +348,13 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(c(TEXT_PRIMARY))
-                                    .child("APFS Disk Capacity"),
+                                    .child(t.rs_capacity_title),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(c(TEXT_SECONDARY))
-                                    .child(format!("{} total", format_bytes(total))),
+                                    .child(locale.fmt_total(&format_bytes(total))),
                             ),
                     )
                     .child(
@@ -400,15 +396,15 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                             .gap_4()
                             .child(legend_dot(
                                 c(GRAD_SPACE_LENS.0),
-                                format!("Used: {}", format_bytes(true_used)),
+                                format!("{}: {}", t.rs_legend_used, format_bytes(true_used)),
                             ))
                             .child(legend_dot(
                                 c(TIER_MOD),
-                                format!("Purgeable: {}", format_bytes(purgeable)),
+                                format!("{}: {}", t.rs_legend_purgeable, format_bytes(purgeable)),
                             ))
                             .child(legend_dot(
                                 c(TIER_SAFE),
-                                format!("Strict Free: {}", format_bytes(strict_free)),
+                                format!("{}: {}", t.rs_legend_free, format_bytes(strict_free)),
                             )),
                     ),
             );
@@ -426,14 +422,14 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                             .flex()
                             .flex_col()
                             .gap_1p5()
-                            .child(kv_row("macOS", doc.macos_version.clone()))
-                            .child(kv_row("Architecture", doc.arch.clone()))
-                            .child(kv_row("P-Cores", doc.p_cores.to_string()))
+                            .child(kv_row(t.rs_kv_macos, doc.macos_version.clone()))
+                            .child(kv_row(t.rs_kv_arch, doc.arch.clone()))
+                            .child(kv_row(t.rs_kv_pcores, doc.p_cores.to_string()))
                             .child(kv_row(
                                 "RLIMIT_NOFILE",
                                 doc.nofile_limit
                                     .map(|n| n.to_string())
-                                    .unwrap_or_else(|| "unknown".to_string()),
+                                    .unwrap_or_else(|| t.common_unknown.to_string()),
                             )),
                     )
                     .child(
@@ -456,19 +452,19 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                                 ),
                             ))
                             .child(kv_row(
-                                "Strict Free Space",
+                                t.rs_kv_strict_free,
                                 doc.strict_free_bytes
                                     .map(format_bytes)
-                                    .unwrap_or_else(|| "unknown".to_string()),
+                                    .unwrap_or_else(|| t.common_unknown.to_string()),
                             ))
                             .child(kv_row(
-                                "Finder Available",
+                                t.rs_kv_finder_avail,
                                 doc.important_available_bytes
                                     .map(format_bytes)
-                                    .unwrap_or_else(|| "unknown".to_string()),
+                                    .unwrap_or_else(|| t.common_unknown.to_string()),
                             ))
                             .child(kv_row(
-                                "Local APFS Snapshots",
+                                t.rs_kv_snapshots,
                                 doc.local_snapshots.len().to_string(),
                             )),
                     ),
@@ -479,7 +475,7 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_SECONDARY))
-                    .child("Darwin Kernel Safety Capabilities"),
+                    .child(t.rs_caps_title),
             )
             .child(
                 div()
@@ -517,13 +513,8 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                     div()
                         .text_xs()
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!(
-                            "… and {} more",
-                            format_plural(
-                                (doc.local_snapshots.len() - 6) as u64,
-                                "snapshot",
-                                "snapshots"
-                            )
+                        .child(locale.fmt_and_more_snapshots(
+                            (doc.local_snapshots.len() - 6) as u64,
                         )),
                 );
             }
@@ -535,7 +526,7 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
                 .w_full()
                 .text_xs()
                 .text_color(c(TEXT_SECONDARY))
-                .child("Running strictly read-only macOS diagnostics…"),
+                .child(t.rs_doctor_running),
         );
     }
 
