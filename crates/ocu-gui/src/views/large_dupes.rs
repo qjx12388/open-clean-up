@@ -7,7 +7,8 @@ use crate::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD, TIER_MOD_SOFT, TIER_SAFE, TIER_SAFE_SOFT, c, ca,
 };
 use crate::workers;
-use gpui::{Context, div, prelude::*, px};
+use gpui::{Context, SharedString, div, prelude::*, px};
+use ocu_core::executor::ExecutionMode;
 use ocu_sys::constants::EF_MAY_SHARE_BLOCKS;
 
 pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
@@ -232,20 +233,27 @@ pub fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> imp
 
     let selected = state.selected_large_indices();
     let selected_bytes = state.selected_large_alloc_bytes();
+    let is_perm = state.delete_mode == ExecutionMode::Permanent;
+    let action_label = match (is_perm, selected.is_empty()) {
+        (true, true) => "Delete Selected Permanently".to_string(),
+        (true, false) => format!("Delete Selected Permanently ({})", selected.len()),
+        (false, true) => "Move Selected to Trash".to_string(),
+        (false, false) => format!("Move Selected to Trash ({})", selected.len()),
+    };
     let action_btn = if !state.busy && !selected.is_empty() {
-        theme::button(
-            "lg-trash",
-            format!("Move Selected to Trash ({})", selected.len()),
-            ButtonVariant::Primary,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
+        let variant = if is_perm {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Primary
+        };
+        theme::button("lg-trash", action_label, variant).on_click(cx.listener(|this, _, _, cx| {
             if let Err(err) = this.state.stage_trash_large_files_confirmation() {
                 this.state.error_banner = Some(err.to_string());
             }
             cx.notify();
         }))
     } else {
-        theme::button("lg-trash", "Move Selected to Trash", ButtonVariant::Disabled)
+        theme::button("lg-trash", action_label, ButtonVariant::Disabled)
     };
 
     let action_bar = theme::card()
@@ -431,9 +439,13 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                     let is_clone = (file.ext_flags & EF_MAY_SHARE_BLOCKS) != 0 && file.clone_id != 0;
                     let reveal_path = file.path.clone();
 
+                    let file_row_id = SharedString::from(format!("dp-file-{g_idx}-{f_idx}"));
+                    let chk_id = SharedString::from(format!("dp-chk-{g_idx}-{f_idx}"));
+                    let rev_id = SharedString::from(format!("dp-rev-{g_idx}-{f_idx}"));
+
                     card = card.child(
                         div()
-                            .id(("dp-file", g_idx * 10_000 + f_idx))
+                            .id(file_row_id)
                             .px_2p5()
                             .py_1p5()
                             .rounded_md()
@@ -451,7 +463,7 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                                     .flex_1()
                                     .child(
                                         div()
-                                            .id(("dp-chk", g_idx * 10_000 + f_idx))
+                                            .id(chk_id)
                                             .cursor_pointer()
                                             .when(!is_last_remaining, |el| {
                                                 el.on_click(cx.listener(move |this, _, _, cx| {
@@ -506,18 +518,15 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
                                             .child(format_unix_age(file.mtime_secs)),
                                     )
                                     .child(
-                                        theme::button(
-                                            ("dp-rev", g_idx * 10_000 + f_idx),
-                                            "Reveal",
-                                            ButtonVariant::Secondary,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) = workers::reveal_in_finder(&reveal_path)
-                                            {
-                                                this.state.error_banner = Some(err);
-                                                cx.notify();
-                                            }
-                                        })),
+                                        theme::button(rev_id, "Reveal", ButtonVariant::Secondary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(err) =
+                                                    workers::reveal_in_finder(&reveal_path)
+                                                {
+                                                    this.state.error_banner = Some(err);
+                                                    cx.notify();
+                                                }
+                                            })),
                                     ),
                             ),
                     );
@@ -545,20 +554,27 @@ pub fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
 
     let selected = state.selected_dupes_pairs();
     let selected_bytes = state.selected_dupes_alloc_bytes();
+    let is_perm = state.delete_mode == ExecutionMode::Permanent;
+    let action_label = match (is_perm, selected.is_empty()) {
+        (true, true) => "Delete Selected Permanently".to_string(),
+        (true, false) => format!("Delete Selected Permanently ({})", selected.len()),
+        (false, true) => "Move Selected to Trash".to_string(),
+        (false, false) => format!("Move Selected to Trash ({})", selected.len()),
+    };
     let action_btn = if !state.busy && !selected.is_empty() {
-        theme::button(
-            "dp-trash",
-            format!("Move Selected to Trash ({})", selected.len()),
-            ButtonVariant::Primary,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
+        let variant = if is_perm {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Primary
+        };
+        theme::button("dp-trash", action_label, variant).on_click(cx.listener(|this, _, _, cx| {
             if let Err(err) = this.state.stage_trash_duplicates_confirmation() {
                 this.state.error_banner = Some(err.to_string());
             }
             cx.notify();
         }))
     } else {
-        theme::button("dp-trash", "Move Selected to Trash", ButtonVariant::Disabled)
+        theme::button("dp-trash", action_label, ButtonVariant::Disabled)
     };
 
     let action_bar = theme::card()

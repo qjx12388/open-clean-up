@@ -124,6 +124,7 @@ fn render_installed_apps(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl
         .child(
             div()
                 .id("app-search-box")
+                .track_focus(&app.app_search_focus)
                 .flex_1()
                 .px_3()
                 .py_1p5()

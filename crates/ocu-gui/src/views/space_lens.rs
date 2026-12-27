@@ -8,6 +8,7 @@ use crate::theme::{
 };
 use crate::workers;
 use gpui::{Context, div, prelude::*, px};
+use ocu_core::executor::ExecutionMode;
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {
     let state = &app.state;
@@ -247,11 +248,15 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
                                     })),
                                 )
                                 .child(
-                                    theme::button(
-                                        ("space-del", node_id as usize),
-                                        "Trash",
-                                        ButtonVariant::Secondary,
-                                    )
+                                    {
+                                        let is_perm = state.delete_mode == ExecutionMode::Permanent;
+                                        let (label, variant) = if is_perm {
+                                            ("Delete", ButtonVariant::Danger)
+                                        } else {
+                                            ("Trash", ButtonVariant::Secondary)
+                                        };
+                                        theme::button(("space-del", node_id as usize), label, variant)
+                                    }
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if let Err(err) = this
