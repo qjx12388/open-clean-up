@@ -324,16 +324,16 @@ jobs:
           - CLI / TUI: \`open-clean-up-${VERSION}-x86_64-pc-windows-msvc.zip\`
           EOF
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS.txt --clobber
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" *.tar.gz *.zip SHA256SUMS.txt --clobber
           elif [ "$EVENT_NAME" = "push" ]; then
-            gh release create "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS.txt \
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" *.tar.gz *.zip SHA256SUMS.txt \
               --verify-tag \
               --title "open-clean-up ${RELEASE_TAG}" \
               --notes-file /tmp/release-notes.md \
               --generate-notes
           else
-            gh release create "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS.txt \
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" *.tar.gz *.zip SHA256SUMS.txt \
               --title "open-clean-up ${RELEASE_TAG}" \
               --notes-file /tmp/release-notes.md \
               --generate-notes
