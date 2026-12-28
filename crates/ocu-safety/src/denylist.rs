@@ -1178,3 +1178,86 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_critical_linux_paths_and_allows_safe_cache_child() {
+        let dl = HardDenylist::build(Path::new("/home/tester"), None, None, &[]);
+        for blocked in [
+            "/etc/passwd",
+            "/usr/bin/ls",
+            "/home/tester/.ssh/id_ed25519",
+            "/home/tester/.local/share/keyrings/login.keyring",
+            "/home/tester/.config/open-clean-up/config.toml",
+        ] {
+            let cp = CanonicalPath::from_test_path(PathBuf::from(blocked));
+            assert!(dl.is_subtree_blocked(&cp), "expected blocked: {blocked}");
+            assert!(
+                dl.check_delete_target(&cp, DeleteScope::AutomatedJunk, SafetyTier::Safe)
+                    .is_err(),
+                "expected delete rejected: {blocked}"
+            );
+        }
+        assert!(
+            dl.check_anchor_root(
+                &CanonicalPath::from_test_path(PathBuf::from("/home/tester/.config")),
+                AllowlistScope::CacheOrLog,
+            )
+            .is_err(),
+            "mixed-state ~/.config must not open under CacheOrLog"
+        );
+        assert!(
+            dl.check_delete_target(
+                &CanonicalPath::from_test_path(PathBuf::from("/home/tester/.cache/thumbnails/a")),
+                DeleteScope::AutomatedJunk,
+                SafetyTier::Safe,
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_critical_windows_paths_and_mixed_state_anchors() {
+        let dl = HardDenylist::build(Path::new(r"C:\Users\tester"), None, None, &[]);
+        for blocked in [
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Users\tester\AppData\Roaming\Microsoft\Credentials\cred",
+            r"C:\Users\tester\.ssh\id_ed25519",
+            r"C:\Users\tester\AppData\Local\open-clean-up\config.toml",
+        ] {
+            let cp = CanonicalPath::from_test_path(PathBuf::from(blocked));
+            assert!(dl.is_subtree_blocked(&cp), "expected blocked: {blocked}");
+            assert!(
+                dl.check_delete_target(&cp, DeleteScope::AutomatedJunk, SafetyTier::Safe)
+                    .is_err(),
+                "expected delete rejected: {blocked}"
+            );
+        }
+        assert!(
+            dl.check_anchor_root(
+                &CanonicalPath::from_test_path(PathBuf::from(r"C:\Users\tester\AppData\Local")),
+                AllowlistScope::CacheOrLog,
+            )
+            .is_err(),
+            "mixed-state AppData\\Local must not open under CacheOrLog"
+        );
+        assert!(
+            dl.check_delete_target(
+                &CanonicalPath::from_test_path(PathBuf::from(
+                    r"C:\Users\tester\AppData\Local\pip\Cache\wheel.whl"
+                )),
+                DeleteScope::AutomatedJunk,
+                SafetyTier::Safe,
+            )
+            .is_ok()
+        );
+    }
+}
