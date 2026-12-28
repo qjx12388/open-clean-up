@@ -2765,9 +2765,20 @@ mod tests {
         assert!(state.confirm_modal.is_none());
 
         // Active user agent stages a Disable confirmation.
+        let expected_disable = if cfg!(target_os = "macos") {
+            "/bin/launchctl disable gui/"
+        } else if cfg!(target_os = "linux") {
+            "set Hidden=true"
+        } else {
+            "0x03 (disabled)"
+        };
         let modal_disable = state.stage_toggle_launch_agent_confirmation(2).unwrap();
         assert_eq!(modal_disable.mode_badge(), "LAUNCH AGENT");
-        assert!(modal_disable.summary.contains("/bin/launchctl disable gui/"));
+        assert!(
+            modal_disable.summary.contains(expected_disable),
+            "unexpected disable summary: {}",
+            modal_disable.summary
+        );
         assert_eq!(
             modal_disable.action,
             GuiAction::ToggleLaunchAgent {
@@ -2778,9 +2789,20 @@ mod tests {
         );
 
         // Disabled user agent stages an Enable confirmation.
+        let expected_enable = if cfg!(target_os = "macos") {
+            "/bin/launchctl enable gui/"
+        } else if cfg!(target_os = "linux") {
+            "set Hidden=false"
+        } else {
+            "0x02 (enabled)"
+        };
         let modal_enable = state.stage_toggle_launch_agent_confirmation(3).unwrap();
         assert_eq!(modal_enable.mode_badge(), "LAUNCH AGENT");
-        assert!(modal_enable.summary.contains("/bin/launchctl enable gui/"));
+        assert!(
+            modal_enable.summary.contains(expected_enable),
+            "unexpected enable summary: {}",
+            modal_enable.summary
+        );
         assert_eq!(
             modal_enable.action,
             GuiAction::ToggleLaunchAgent {
