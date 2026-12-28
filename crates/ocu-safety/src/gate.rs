@@ -1590,7 +1590,8 @@ fn check_trash_ownership(
         // uninstall of user-owned `.app`) or sticky `/private/tmp` (user-owned temp files).
         let allowed_shared_parent = (root.scope() == AllowlistScope::ApplicationsDir
             && scope == DeleteScope::UninstallApp)
-            || (root.scope() == AllowlistScope::TempDir && parent_policy_key == "/private/tmp");
+            || (root.scope() == AllowlistScope::TempDir
+                && matches!(parent_policy_key, "/private/tmp" | "/tmp" | "/var/tmp"));
         if !allowed_shared_parent {
             return Err(BlockedReason::TrashOwnershipMismatch {
                 expected_uid: euid,

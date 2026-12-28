@@ -910,15 +910,24 @@ fn render_launch_agents_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) ->
                             .items_center()
                             .gap_1p5()
                             .flex_none()
-                            .child(
-                                theme::button(("la-rev", idx), t.common_reveal, ButtonVariant::Secondary)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = workers::reveal_in_finder(&reveal_path) {
-                                            this.state.error_banner = Some(err);
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
+                            .when(reveal_path.is_absolute(), |el| {
+                                el.child(
+                                    theme::button(
+                                        ("la-rev", idx),
+                                        t.common_reveal,
+                                        ButtonVariant::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Err(err) = workers::reveal_in_finder(&reveal_path)
+                                            {
+                                                this.state.error_banner = Some(err);
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
                             .child(toggle_btn),
                     ),
             );

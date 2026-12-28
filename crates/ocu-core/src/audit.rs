@@ -305,6 +305,16 @@ impl AuditLog {
 
             match gate.restore_exclusive(trashed_path, &rec.original_path) {
                 Ok(()) => {
+                    #[cfg(target_os = "linux")]
+                    if let (Some(parent), Some(file_name)) =
+                        (trashed_path.parent(), trashed_path.file_name())
+                        && parent.file_name().and_then(|n| n.to_str()) == Some("files")
+                        && let Some(trash_root) = parent.parent()
+                    {
+                        let mut info_name = file_name.to_os_string();
+                        info_name.push(".trashinfo");
+                        let _ = fs::remove_file(trash_root.join("info").join(info_name));
+                    }
                     restored += 1;
                     items.push(RestoreItemResult {
                         original_path: rec.original_path.clone(),

@@ -439,22 +439,24 @@ pub fn unlinkat_safe(
 ) -> Result<(), SysError> {
     let c_name = validate_single_component(name)?;
     let st = fstatat_realdev(dir, name)?;
-    if st.is_symlink() {
-        return Err(SysError::InvalidPath("refusing unlinkat on symlink".to_string()));
+    if is_dir {
+        if !st.is_dir() || st.is_symlink() {
+            return Err(SysError::InvalidPath(
+                "expected non-symlink directory in unlinkat_safe".to_string(),
+            ));
+        }
+    } else if !st.is_file() && !st.is_symlink() {
+        return Err(SysError::InvalidPath(
+            "expected regular file or symlink in unlinkat_safe".to_string(),
+        ));
     }
-    if is_dir && !st.is_dir() {
-        return Err(SysError::InvalidPath("expected directory in unlinkat_safe".to_string()));
-    }
-    if !is_dir && !st.is_file() {
-        return Err(SysError::InvalidPath("expected regular file in unlinkat_safe".to_string()));
-    }
-    if require_unique && !is_dir && st.nlink != 1 {
+    if require_unique && st.is_file() && st.nlink != 1 {
         return Err(SysError::InvalidPath(format!(
             "refusing to unlink hardlinked file (nlink={})",
             st.nlink
         )));
     }
-    if reject_busy && !is_dir && crate::process::has_open_fd_for_uid(st.synth_dev, st.ino)? {
+    if reject_busy && st.is_file() && crate::process::has_open_fd_for_uid(st.synth_dev, st.ino)? {
         return Err(SysError::Io {
             op: "unlinkat(busy_check)",
             source: std::io::Error::from_raw_os_error(libc::EBUSY),

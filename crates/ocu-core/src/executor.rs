@@ -33,9 +33,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const ERRNO_EPERM: i32 = 1;
-const ERRNO_EACCES: i32 = 13;
-
 /// Deletion execution strategy for [`execute_targets`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -338,17 +335,22 @@ fn execute_single_trash(
     }
 
     match gate.execute_trash(&target.permit) {
-        Ok((canon, trashed_path)) => make_pair(
-            tx_id,
-            ExecutionMode::Trash,
-            target,
-            canon.into_path_buf(),
-            Some(trashed_path),
-            alloc,
-            ItemOutcome::Trashed,
-            None,
-            None,
-        ),
+        Ok((canon, trashed_path)) => {
+            let orig = canon.into_path_buf();
+            // Windows Recycle Bin hides internal `$R*` paths and returns `orig` as a sentinel.
+            let recorded_trash = (trashed_path != orig).then_some(trashed_path);
+            make_pair(
+                tx_id,
+                ExecutionMode::Trash,
+                target,
+                orig,
+                recorded_trash,
+                alloc,
+                ItemOutcome::Trashed,
+                None,
+                None,
+            )
+        }
         Err(blocked) => {
             let outcome = classify_blocked_outcome(&blocked);
             make_pair(
@@ -741,8 +743,7 @@ fn unlink_with_optional_chmod(
         Err(e) if e.is_busy() => Err(BlockedReason::FileBusyOpenFd),
         Err(e)
             if chmod_readonly
-                && (e.is_permission_denied()
-                    || matches!(e.raw_os_error(), Some(ERRNO_EACCES) | Some(ERRNO_EPERM))) =>
+                && (e.is_permission_denied() || crate::scanner::is_perm_errno(e.raw_os_error())) =>
         {
             let _ = fchmodat_user_write(dirfd, name, is_dir);
             unlinkat_safe(dirfd, name, is_dir, require_unique, reject_busy).map_err(|e2| {
@@ -769,8 +770,10 @@ fn classify_blocked_outcome(reason: &BlockedReason) -> ItemOutcome {
 fn is_perm_msg(msg: &str) -> bool {
     msg.contains("Permission denied")
         || msg.contains("Operation not permitted")
+        || msg.contains("Access is denied")
         || msg.contains("os error 13")
         || msg.contains("os error 1")
+        || msg.contains("os error 5")
 }
 
 #[allow(clippy::too_many_arguments)]

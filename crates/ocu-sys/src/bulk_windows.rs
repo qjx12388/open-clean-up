@@ -104,14 +104,15 @@ where
                 0
             };
 
-            let (file_id, link_count, dev) = if obj_type == ObjType::Regular {
-                let child_path = dir.path().join(&name_os);
-                crate::fs_ops::lstat_realdev(&child_path)
-                    .map(|st| (st.ino, st.nlink as u32, st.real_dev))
-                    .unwrap_or((0, 1, parent_dev))
-            } else {
-                (0, 1, parent_dev)
-            };
+            let (file_id, link_count, dev) =
+                if matches!(obj_type, ObjType::Regular | ObjType::Directory) {
+                    let child_path = dir.path().join(&name_os);
+                    crate::fs_ops::lstat_realdev(&child_path)
+                        .map(|st| (st.ino, st.nlink as u32, st.real_dev))
+                        .unwrap_or((0, 1, parent_dev))
+                } else {
+                    (0, 1, parent_dev)
+                };
 
             visited += 1;
             let entry = BulkEntry {

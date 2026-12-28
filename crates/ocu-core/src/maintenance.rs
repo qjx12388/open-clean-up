@@ -688,7 +688,7 @@ fn list_autostart_linux(home: &Path) -> Vec<LaunchAgentItem> {
                 run_at_load: true,
                 keep_alive: false,
                 disabled: hidden,
-                is_apple: is_sys && scope == LaunchAgentScope::Global,
+                is_apple: is_sys,
             });
         }
     }
@@ -734,6 +734,11 @@ fn list_startup_windows(home: &Path) -> Vec<LaunchAgentItem> {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if !label.is_empty() && !label.eq_ignore_ascii_case("desktop") {
+                    let disabled = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(ocu_sys::winreg::is_startup_folder_disabled);
+                    let is_self = label.to_ascii_lowercase().contains("open-clean-up");
                     items.push(LaunchAgentItem {
                         label,
                         program: Some(path.display().to_string()),
@@ -741,8 +746,8 @@ fn list_startup_windows(home: &Path) -> Vec<LaunchAgentItem> {
                         scope: LaunchAgentScope::User,
                         run_at_load: true,
                         keep_alive: false,
-                        disabled: false,
-                        is_apple: false,
+                        disabled,
+                        is_apple: is_self,
                     });
                 }
             }
@@ -939,9 +944,16 @@ pub fn preview_toggle_launch_agent(label: &str, plist_path: &Path, enable: bool)
     }
     #[cfg(windows)]
     {
-        let _ = plist_path;
         let flag = if enable { "0x02 (enabled)" } else { "0x03 (disabled)" };
-        format!(r"reg HKCU\...\StartupApproved\Run\{label} = {flag}")
+        if plist_path.is_absolute() {
+            let name = plist_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(label);
+            format!(r"reg HKCU\...\StartupApproved\StartupFolder\{name} = {flag}")
+        } else {
+            format!(r"reg HKCU\...\StartupApproved\Run\{label} = {flag}")
+        }
     }
 }
 
@@ -1003,8 +1015,7 @@ pub fn toggle_user_launch_agent(
     }
     #[cfg(windows)]
     {
-        let _ = (home, plist_path);
-        toggle_user_startup_windows(label, enable)
+        toggle_user_startup_windows(home, label, plist_path, enable)
     }
 }
 
@@ -1039,9 +1050,30 @@ fn toggle_user_autostart_linux(
             "not a .desktop file: {file_name:?}"
         ))));
     }
+    let Some(parent) = desktop_path.parent() else {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(
+            "autostart entry has no parent directory".to_string(),
+        )));
+    };
     let autostart_dir = home.join(".config/autostart");
     let dir_fd = open_dir_nofollow_any(&autostart_dir)?;
+    let dir_stat = ocu_sys::fs_ops::fstat_fd_realdev(dir_fd.as_handle())?;
     let canon_dir = ocu_sys::fs_ops::fd_getpath(dir_fd.as_handle())?;
+    let parent_fd = open_dir_nofollow_any(parent).map_err(|e| {
+        CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+            "cannot verify autostart parent {parent:?}: {e}"
+        )))
+    })?;
+    let parent_stat = ocu_sys::fs_ops::fstat_fd_realdev(parent_fd.as_handle())?;
+    let canon_parent = ocu_sys::fs_ops::fd_getpath(parent_fd.as_handle())?;
+    if parent_stat.real_dev != dir_stat.real_dev
+        || parent_stat.ino != dir_stat.ino
+        || canon_parent != canon_dir
+    {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+            "autostart path {desktop_path:?} is outside canonical {canon_dir:?}"
+        ))));
+    }
     let file = ocu_sys::fs_ops::openat_file_nocache_nofollow(
         dir_fd.as_handle(),
         std::ffi::OsStr::new(file_name),
@@ -1103,7 +1135,12 @@ fn toggle_user_autostart_linux(
 }
 
 #[cfg(windows)]
-fn toggle_user_startup_windows(label: &str, enable: bool) -> Result<String, CoreError> {
+fn toggle_user_startup_windows(
+    home: &Path,
+    label: &str,
+    plist_path: &Path,
+    enable: bool,
+) -> Result<String, CoreError> {
     let trimmed = label.trim();
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
@@ -1114,6 +1151,49 @@ fn toggle_user_startup_windows(label: &str, enable: bool) -> Result<String, Core
         return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
             "refusing to toggle protected startup item: {trimmed:?}"
         ))));
+    }
+    if plist_path.is_absolute() {
+        if plist_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(CoreError::Blocked(BlockedReason::DenylistedPath(
+                "parent traversal disallowed in startup folder path".to_string(),
+            )));
+        }
+        let Some(parent) = plist_path.parent() else {
+            return Err(CoreError::Blocked(BlockedReason::DenylistedPath(
+                "startup folder item has no parent directory".to_string(),
+            )));
+        };
+        let Some(file_name) = plist_path.file_name().and_then(|n| n.to_str()) else {
+            return Err(CoreError::Blocked(BlockedReason::DenylistedPath(
+                "invalid startup folder filename".to_string(),
+            )));
+        };
+        let expected_dir =
+            home.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup");
+        let dir_fd = open_dir_nofollow_any(&expected_dir)?;
+        let dir_stat = ocu_sys::fs_ops::fstat_fd_realdev(dir_fd.as_handle())?;
+        let parent_fd = open_dir_nofollow_any(parent)?;
+        let parent_stat = ocu_sys::fs_ops::fstat_fd_realdev(parent_fd.as_handle())?;
+        if parent_stat.real_dev != dir_stat.real_dev || parent_stat.ino != dir_stat.ino {
+            return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+                "startup item {plist_path:?} is outside user Startup folder"
+            ))));
+        }
+        let entry_stat =
+            ocu_sys::fs_ops::fstatat_realdev(dir_fd.as_handle(), std::ffi::OsStr::new(file_name))?;
+        if !entry_stat.is_file() || entry_stat.is_symlink() {
+            return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+                "startup folder item is not a regular file: {file_name:?}"
+            ))));
+        }
+        ocu_sys::winreg::set_hkcu_startup_folder_approved(file_name, enable)?;
+        return Ok(format!(
+            "{} startup folder item {file_name}.",
+            if enable { "Enabled" } else { "Disabled" }
+        ));
     }
     let exists_hkcu = ocu_sys::winreg::list_run_entries().iter().any(|e| {
         e.hive == ocu_sys::winreg::RegHive::CurrentUser && e.name.eq_ignore_ascii_case(trimmed)

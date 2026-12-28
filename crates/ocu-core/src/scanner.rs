@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const ERRNO_EPERM: i32 = 1;
+#[cfg(unix)]
 const ERRNO_EACCES: i32 = 13;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 /// Cap on per-scan `getattrlistat_private_size` syscalls for partially-modified CoW clones
@@ -390,7 +392,14 @@ pub(crate) fn classify_dir_entry(
 
 #[inline]
 pub(crate) fn is_perm_errno(code: Option<i32>) -> bool {
-    matches!(code, Some(ERRNO_EPERM) | Some(ERRNO_EACCES))
+    #[cfg(unix)]
+    {
+        matches!(code, Some(ERRNO_EPERM) | Some(ERRNO_EACCES))
+    }
+    #[cfg(windows)]
+    {
+        matches!(code, Some(5) | Some(1314))
+    }
 }
 
 struct AtomicSummary {

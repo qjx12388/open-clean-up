@@ -454,8 +454,8 @@ pub fn unlinkat_safe(
 ) -> Result<(), SysError> {
     validate_single_component(name)?;
     let full = dir.path().join(name);
-    // Open exclusively with `FILE_SHARE_NONE` when `reject_busy` is requested so busy files fail atomically!
-    let share = if reject_busy {
+    // Open exclusively with `FILE_SHARE_NONE` for files when `reject_busy` is requested so busy files fail atomically.
+    let share = if reject_busy && !is_dir {
         FILE_SHARE_NONE.0
     } else {
         (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0
@@ -469,20 +469,28 @@ pub fn unlinkat_safe(
         }
     };
     if is_reparse_point(info.dwFileAttributes) {
-        let _ = unsafe { CloseHandle(handle) };
-        return Err(SysError::InvalidPath("refusing unlink on reparse point".to_string()));
-    }
-    let actually_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-    if is_dir != actually_dir {
-        let _ = unsafe { CloseHandle(handle) };
-        return Err(SysError::InvalidPath("file type mismatch in unlinkat_safe".to_string()));
-    }
-    if require_unique && !is_dir && info.nNumberOfLinks != 1 {
-        let _ = unsafe { CloseHandle(handle) };
-        return Err(SysError::InvalidPath(format!(
-            "refusing unlink on hardlinked file (nlink={})",
-            info.nNumberOfLinks
-        )));
+        if is_dir {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(SysError::InvalidPath(
+                "refusing rmdir on reparse point".to_string(),
+            ));
+        }
+        // Proceeding with a `FILE_FLAG_OPEN_REPARSE_POINT` handle deletes only the link itself.
+    } else {
+        let actually_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        if is_dir != actually_dir {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(SysError::InvalidPath(
+                "file type mismatch in unlinkat_safe".to_string(),
+            ));
+        }
+        if require_unique && !is_dir && info.nNumberOfLinks != 1 {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(SysError::InvalidPath(format!(
+                "refusing unlink on hardlinked file (nlink={})",
+                info.nNumberOfLinks
+            )));
+        }
     }
     let disp = FILE_DISPOSITION_INFO {
         DeleteFile: true,

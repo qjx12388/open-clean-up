@@ -2018,8 +2018,9 @@ pub fn run_monitor(
             let query = format!(
                 "*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= {ms}]]]"
             );
+            let q_arg = format!("/q:{query}");
             match Command::new("wevtutil")
-                .args(["qe", "Application", "/q:", &query, "/c:500", "/rd:true", "/f:xml"])
+                .args(["qe", "Application", &q_arg, "/c:500", "/rd:true", "/f:xml"])
                 .output()
             {
                 Ok(out) if out.status.success() => {

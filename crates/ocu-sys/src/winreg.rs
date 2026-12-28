@@ -341,10 +341,40 @@ pub fn list_run_entries() -> Vec<RunKeyEntry> {
     out
 }
 
+/// Check whether a Windows Startup Folder entry is disabled in `HKCU\...\StartupApproved\StartupFolder`.
+pub fn is_startup_folder_disabled(file_name: &str) -> bool {
+    let Some(ak) = open_key(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+        KEY_READ.0,
+    ) else {
+        return false;
+    };
+    query_binary(ak.0, file_name)
+        .and_then(|b| b.first().copied())
+        .is_some_and(|first| (first & 0x01) != 0)
+}
+
 /// Enable or disable a per-user `HKCU` `Run` entry via `Explorer\StartupApproved\Run`
 /// (the same non-destructive mechanism Task Manager uses; never modifies `HKLM`).
 pub fn set_hkcu_startup_approved(name: &str, enable: bool) -> Result<(), SysError> {
-    let subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    set_hkcu_startup_approved_in(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        name,
+        enable,
+    )
+}
+
+/// Enable or disable a per-user Startup Folder item via `Explorer\StartupApproved\StartupFolder`.
+pub fn set_hkcu_startup_folder_approved(file_name: &str, enable: bool) -> Result<(), SysError> {
+    set_hkcu_startup_approved_in(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+        file_name,
+        enable,
+    )
+}
+
+fn set_hkcu_startup_approved_in(subkey: &str, name: &str, enable: bool) -> Result<(), SysError> {
     let wide_sub = to_wide_nul(subkey);
     let mut hkey = HKEY::default();
     // SAFETY: creates or opens HKCU StartupApproved\Run for write access.
