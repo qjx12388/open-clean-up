@@ -13,6 +13,7 @@ use ocu_core::maintenance::{
     DoctorReport, LaunchAgentItem, LaunchAgentScope, MaintenanceAction, MaintenanceResult,
     preview_toggle_launch_agent,
 };
+use ocu_core::monitor::{AlertSeverity, MonitorReport, ProcessAnomalyKind};
 use ocu_core::rules::{RuleCategory, ScanCandidate, ScanReport};
 use ocu_core::scanner::ScanProgress;
 use ocu_safety::SafetyTier;
@@ -71,6 +72,13 @@ impl NavSection {
             Self::RestoreSafety => "Undo Trash transactions safely via RENAME_EXCL and inspect macOS host health",
         }
     }
+}
+
+/// Active sub-tab inside [`NavSection::Performance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PerformanceSubTab {
+    Monitor,
+    LaunchAgents,
 }
 
 /// Active sub-tab inside [`NavSection::Applications`].
@@ -232,6 +240,11 @@ pub enum GuiAction {
         plist_path: PathBuf,
         enable: bool,
     },
+    TerminateProcess {
+        pid: i32,
+        name: String,
+        force: bool,
+    },
 }
 
 /// Modal confirmation descriptor shown before any mutating operation runs.
@@ -260,6 +273,8 @@ impl PendingConfirmation {
             GuiAction::RestoreTransaction(_) => "RESTORE (RENAME_EXCL)",
             GuiAction::RunMaintenance(_) => "SYSTEM MAINTENANCE",
             GuiAction::ToggleLaunchAgent { .. } => "LAUNCH AGENT",
+            GuiAction::TerminateProcess { force: true, .. } => "FORCE QUIT",
+            GuiAction::TerminateProcess { force: false, .. } => "QUIT PROCESS",
             _ => match self.mode {
                 ExecutionMode::DryRun => "DRY RUN (NO CHANGES)",
                 ExecutionMode::Trash => "MOVE TO TRASH",
@@ -280,6 +295,7 @@ pub enum RefreshHint {
     Transactions,
     Doctor,
     LaunchAgents,
+    Monitor,
 }
 
 /// Complete GPUI-independent application state for `open-clean-up-gui`.
@@ -307,6 +323,11 @@ pub struct GuiState {
     pub delete_mode: ExecutionMode,
 
     // Performance & LaunchAgents
+    // Performance (Monitor + LaunchAgents)
+    pub perf_sub_tab: PerformanceSubTab,
+    pub monitor_report: Option<MonitorReport>,
+    pub monitor_loading: bool,
+    pub monitor_auto_refresh: bool,
     pub launch_agents: Vec<LaunchAgentItem>,
 
     // Applications & Orphans
@@ -395,6 +416,10 @@ impl GuiState {
             smart_focused: None,
             delete_mode: ExecutionMode::Trash,
 
+            perf_sub_tab: PerformanceSubTab::Monitor,
+            monitor_report: None,
+            monitor_loading: false,
+            monitor_auto_refresh: true,
             launch_agents: Vec::new(),
 
             apps_sub_tab: AppsSubTab::InstalledApps,
@@ -1466,6 +1491,74 @@ impl GuiState {
         Ok(self.confirm_modal.as_ref().expect("just set"))
     }
 
+    /// Stage a Cancel-default confirmation modal to quit (`SIGTERM`) or force-quit (`SIGKILL`)
+    /// a non-protected user process reported by the monitor.
+    pub fn stage_terminate_process_confirmation(
+        &mut self,
+        proc_idx: usize,
+        force: bool,
+    ) -> Result<&PendingConfirmation, &'static str> {
+        let Some(proc_info) = self
+            .monitor_report
+            .as_ref()
+            .and_then(|r| r.abnormal_processes.get(proc_idx))
+        else {
+            return Err("Selected process is no longer in the monitor snapshot.");
+        };
+        if proc_info.is_system_protected {
+            return Err("Protected macOS system or self processes cannot be terminated.");
+        }
+        if proc_info.anomaly == ProcessAnomalyKind::Zombie || proc_info.state.starts_with('Z') {
+            return Err("Zombie processes have already exited; restart the parent app instead.");
+        }
+
+        let display = proc_info.app_name.as_deref().unwrap_or(&proc_info.name);
+        let preview_paths = proc_info
+            .executable_path
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let detail = self.locale.fmt_mon_process_summary(proc_info);
+        let title = self.locale.fmt_confirm_terminate_title(force, display);
+        let summary =
+            self.locale
+                .fmt_confirm_terminate_summary(force, display, proc_info.pid, &detail);
+
+        self.confirm_modal = Some(PendingConfirmation {
+            title,
+            summary,
+            mode: if force {
+                ExecutionMode::Permanent
+            } else {
+                ExecutionMode::Trash
+            },
+            item_count: 1,
+            total_alloc_bytes: proc_info.rss_bytes,
+            preview_paths,
+            has_snapshots: false,
+            action: GuiAction::TerminateProcess {
+                pid: proc_info.pid,
+                name: proc_info.name.clone(),
+                force,
+            },
+        });
+        Ok(self.confirm_modal.as_ref().expect("just set"))
+    }
+
+    /// Total count of abnormal processes plus Warning/Critical error log entries.
+    pub fn monitor_alert_count(&self) -> usize {
+        self.monitor_report
+            .as_ref()
+            .map(|r| {
+                r.abnormal_processes.len()
+                    + r.error_logs
+                        .iter()
+                        .filter(|e| matches!(e.severity, AlertSeverity::Warning | AlertSeverity::Critical))
+                        .count()
+            })
+            .unwrap_or(0)
+    }
+
     // =========================================================================
     // WorkerMessage reducer
     // =========================================================================
@@ -1849,6 +1942,50 @@ impl GuiState {
                     }
                     Err(err) => {
                         self.set_error(format!("{verb} LaunchAgent `{label}` failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::MonitorLoaded(res) => {
+                if let Err(err) = &res
+                    && is_cancelled_error(err)
+                {
+                    return None;
+                }
+                self.monitor_loading = false;
+                self.complete_smart_care_background_task();
+                match res {
+                    Ok(report) => {
+                        let proc_n = report.abnormal_processes.len();
+                        let log_n = report.error_logs.len();
+                        let ms = report.elapsed_ms;
+                        self.monitor_report = Some(report);
+                        if !self.busy {
+                            self.status_message =
+                                self.locale.fmt_status_monitor_done(proc_n, log_n, ms);
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Monitor failed: {err}"));
+                    }
+                }
+                None
+            }
+            WorkerMessage::ProcessTerminated {
+                pid,
+                name,
+                force,
+                result,
+            } => {
+                self.finish_busy();
+                match result {
+                    Ok(_) => {
+                        self.status_message =
+                            self.locale.fmt_status_process_terminated(force, &name, pid);
+                        return Some(RefreshHint::Monitor);
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Terminate `{name}` (PID {pid}) failed: {err}"));
                     }
                 }
                 None
@@ -2839,5 +2976,157 @@ mod tests {
         assert!(m.title.contains("维护"));
         assert!(m.summary.contains("DNS"));
         state.cancel_confirmation();
+    }
+
+    #[test]
+    fn test_monitor_loaded_and_terminate_confirmation_guards() {
+        use ocu_core::monitor::{
+            AbnormalProcess, LogEventKind, MonitorReport, ProcessAnomalyKind, Recommendation,
+            RecommendationId,
+        };
+
+        let mut state = GuiState::new(PathBuf::from("/Users/test"), AppConfig::default());
+        state.set_locale(Locale::ZhCn);
+        state.monitor_loading = true;
+        let report = MonitorReport {
+            sampled_at_epoch: 1_700_000_000,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            cpu_cores: 8,
+            total_processes_scanned: 120,
+            abnormal_processes: vec![
+                AbnormalProcess {
+                    pid: 414,
+                    ppid: 1,
+                    uid: 88,
+                    name: "WindowServer".to_string(),
+                    app_name: None,
+                    executable_path: Some(PathBuf::from("/System/Library/WindowServer")),
+                    state: "Rs".to_string(),
+                    cpu_percent: 95.0,
+                    rss_bytes: 200 * 1024 * 1024,
+                    memory_percent: 1.2,
+                    elapsed: "10:00".to_string(),
+                    is_system_protected: true,
+                    anomaly: ProcessAnomalyKind::HighCpu,
+                    severity: AlertSeverity::Warning,
+                    recent_error_count: 0,
+                    recent_crash_count: 0,
+                    summary: "CPU 95.0%".to_string(),
+                    recommendation: Recommendation {
+                        id: RecommendationId::InspectSystemDaemonErrorBurst,
+                        title: "Inspect".to_string(),
+                        steps: "Steps".to_string(),
+                        command_hint: None,
+                    },
+                },
+                AbnormalProcess {
+                    pid: 4242,
+                    ppid: 1,
+                    uid: 501,
+                    name: "RunawayApp".to_string(),
+                    app_name: Some("RunawayApp".to_string()),
+                    executable_path: Some(PathBuf::from("/Applications/RunawayApp.app/Contents/MacOS/RunawayApp")),
+                    state: "R".to_string(),
+                    cpu_percent: 185.0,
+                    rss_bytes: 900 * 1024 * 1024,
+                    memory_percent: 5.5,
+                    elapsed: "01:12".to_string(),
+                    is_system_protected: false,
+                    anomaly: ProcessAnomalyKind::ErrorStorm,
+                    severity: AlertSeverity::Critical,
+                    recent_error_count: 10,
+                    recent_crash_count: 0,
+                    summary: "10 recent error/fault log(s)".to_string(),
+                    recommendation: Recommendation {
+                        id: RecommendationId::InspectOrQuitHighCpu,
+                        title: "Quit".to_string(),
+                        steps: "Steps".to_string(),
+                        command_hint: None,
+                    },
+                },
+                AbnormalProcess {
+                    pid: 5151,
+                    ppid: 100,
+                    uid: 501,
+                    name: "<defunct>".to_string(),
+                    app_name: None,
+                    executable_path: None,
+                    state: "Z".to_string(),
+                    cpu_percent: 0.0,
+                    rss_bytes: 0,
+                    memory_percent: 0.0,
+                    elapsed: "00:10".to_string(),
+                    is_system_protected: false,
+                    anomaly: ProcessAnomalyKind::Zombie,
+                    severity: AlertSeverity::Warning,
+                    recent_error_count: 0,
+                    recent_crash_count: 0,
+                    summary: "Zombie state (Z) waiting on parent PID 100".to_string(),
+                    recommendation: Recommendation {
+                        id: RecommendationId::InspectZombieParent,
+                        title: "Restart parent".to_string(),
+                        steps: "Steps".to_string(),
+                        command_hint: None,
+                    },
+                },
+            ],
+            error_logs: vec![ocu_core::monitor::ErrorLogEntry {
+                id: "diag:crashy:Crash".to_string(),
+                source: "DiagnosticReports".to_string(),
+                kind: LogEventKind::Crash,
+                severity: AlertSeverity::Critical,
+                process_name: "Crashy".to_string(),
+                app_name: None,
+                pid: None,
+                count: 2,
+                fault_count: 2,
+                timestamp: "2026-12-27 10:00:00".to_string(),
+                timestamp_epoch: 1_700_000_000,
+                report_path: None,
+                subsystem: None,
+                message: "boom".to_string(),
+                recommendation: Recommendation {
+                    id: RecommendationId::CheckCrashLogsAndUpdateApp,
+                    title: "Update".to_string(),
+                    steps: "Steps".to_string(),
+                    command_hint: None,
+                },
+            }],
+            critical_count: 2,
+            warning_count: 2,
+            diag_reports_scanned: 2,
+            unified_log_events_scanned: 10,
+            unified_log_window_mins: 10,
+            elapsed_ms: 42,
+            warnings: Vec::new(),
+        };
+
+        state.apply_worker_message(WorkerMessage::MonitorLoaded(Ok(report.clone())));
+        assert!(!state.monitor_loading);
+        assert_eq!(state.monitor_alert_count(), 4);
+        assert!(state.stage_terminate_process_confirmation(0, false).is_err());
+        assert!(state.stage_terminate_process_confirmation(2, false).is_err());
+
+        let modal = state.stage_terminate_process_confirmation(1, true).unwrap();
+        assert_eq!(modal.mode, ExecutionMode::Permanent);
+        assert!(modal.title.contains("强制退出"));
+        assert!(modal.summary.contains("4242"));
+        assert!(modal.summary.contains("条近期错误/故障日志"));
+        assert!(!modal.summary.contains("recent error"));
+
+        state.begin_smart_care(5);
+        state.monitor_loading = true;
+        state.status_message = "BUSY_SENTINEL".to_string();
+        state.apply_worker_message(WorkerMessage::MonitorLoaded(Err(
+            "Operation cancelled".to_string(),
+        )));
+        assert!(state.monitor_loading);
+        assert_eq!(state.smart_care_pending, 5);
+        assert!(state.error_banner.is_none());
+
+        state.apply_worker_message(WorkerMessage::MonitorLoaded(Ok(report)));
+        assert!(!state.monitor_loading);
+        assert_eq!(state.smart_care_pending, 4);
+        assert_eq!(state.status_message, "BUSY_SENTINEL");
     }
 }

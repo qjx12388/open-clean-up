@@ -3,8 +3,8 @@
 
 use crate::i18n::Locale;
 use crate::state::{
-    AppsSubTab, ClutterSubTab, GuiAction, GuiState, NavSection, PendingConfirmation, RefreshHint,
-    display_path, format_bytes, format_count,
+    AppsSubTab, ClutterSubTab, GuiAction, GuiState, NavSection, PendingConfirmation,
+    PerformanceSubTab, RefreshHint, display_path, format_bytes, format_count,
 };
 use crate::theme::{
     self, ACCENT_BLUE, BG_BACKDROP, BG_CARD_HOVER, BG_INPUT, BG_SIDEBAR_BOT, BG_SIDEBAR_TOP,
@@ -22,11 +22,12 @@ use gpui::{
 };
 use ocu_core::config::AppConfig;
 use ocu_core::executor::ExecutionMode;
+use ocu_core::monitor::MonitorConfig;
 use ocu_safety::SafetyGate;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 actions!(
     ocu_gui,
@@ -89,6 +90,32 @@ impl LaunchAgentFilter {
     }
 }
 
+/// Filter chip state for abnormal processes in the Performance monitor tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcMonitorFilter {
+    All,
+    Critical,
+    Resource,
+    HangError,
+}
+
+impl ProcMonitorFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Critical, Self::Resource, Self::HangError];
+}
+
+/// Filter chip state for error logs & diagnostic reports in the Performance monitor tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogMonitorFilter {
+    All,
+    CrashHang,
+    Resource,
+    Burst,
+}
+
+impl LogMonitorFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::CrashHang, Self::Resource, Self::Burst];
+}
+
 /// Root GPUI view entity owning `GuiState`, the shared `SafetyGate`, and background worker channel.
 pub struct CleanUpApp {
     pub state: GuiState,
@@ -96,10 +123,14 @@ pub struct CleanUpApp {
     tx: Sender<WorkerMessage>,
     rx: Receiver<WorkerMessage>,
     cancel_token: Option<Arc<AtomicBool>>,
+    monitor_cancel_token: Option<Arc<AtomicBool>>,
+    last_monitor_poll: Instant,
     pub focus_handle: FocusHandle,
     pub app_search_focus: FocusHandle,
     pub app_search_focused: bool,
     pub launch_agent_filter: LaunchAgentFilter,
+    pub proc_monitor_filter: ProcMonitorFilter,
+    pub log_monitor_filter: LogMonitorFilter,
     pub show_about_modal: bool,
 }
 
@@ -130,10 +161,14 @@ impl CleanUpApp {
             tx,
             rx,
             cancel_token: None,
+            monitor_cancel_token: None,
+            last_monitor_poll: Instant::now(),
             focus_handle,
             app_search_focus,
             app_search_focused: false,
             launch_agent_filter: LaunchAgentFilter::All,
+            proc_monitor_filter: ProcMonitorFilter::All,
+            log_monitor_filter: LogMonitorFilter::All,
             show_about_modal: false,
         };
 
@@ -141,6 +176,7 @@ impl CleanUpApp {
         app.trigger_run_doctor(cx);
         app.trigger_load_transactions(cx);
         app.trigger_load_launch_agents(cx);
+        app.trigger_monitor_scan(cx);
         app
     }
 
@@ -226,6 +262,17 @@ impl CleanUpApp {
                     for hint in hints {
                         app.handle_refresh_hint(hint, cx);
                     }
+                    if app.state.active_section == NavSection::Performance
+                        && app.state.perf_sub_tab == PerformanceSubTab::Monitor
+                        && app.state.monitor_auto_refresh
+                        && !app.state.monitor_loading
+                        && !app.state.busy
+                        && app.state.confirm_modal.is_none()
+                        && app.last_monitor_poll.elapsed() >= Duration::from_secs(15)
+                    {
+                        app.trigger_monitor_scan(cx);
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -263,6 +310,7 @@ impl CleanUpApp {
             RefreshHint::Transactions => self.trigger_load_transactions(cx),
             RefreshHint::Doctor => self.trigger_run_doctor(cx),
             RefreshHint::LaunchAgents => self.trigger_load_launch_agents(cx),
+            RefreshHint::Monitor => self.trigger_monitor_scan(cx),
         }
     }
 
@@ -274,10 +322,13 @@ impl CleanUpApp {
             NavSection::Cleanup if self.state.smart_report.is_none() && !self.state.busy => {
                 self.trigger_smart_scan(cx);
             }
-            NavSection::Performance
-                if self.state.launch_agents.is_empty() && !self.state.busy =>
-            {
-                self.trigger_load_launch_agents(cx);
+            NavSection::Performance => {
+                if self.state.launch_agents.is_empty() && !self.state.busy {
+                    self.trigger_load_launch_agents(cx);
+                }
+                if self.state.monitor_report.is_none() && !self.state.monitor_loading {
+                    self.trigger_monitor_scan(cx);
+                }
             }
             NavSection::Applications if self.state.installed_apps.is_empty() && !self.state.busy => {
                 self.trigger_load_apps_and_orphans(cx);
@@ -310,6 +361,10 @@ impl CleanUpApp {
         if let Some(tok) = &self.cancel_token {
             tok.store(true, Ordering::Relaxed);
         }
+        if let Some(tok) = &self.monitor_cancel_token {
+            tok.store(true, Ordering::Relaxed);
+        }
+        self.state.monitor_loading = false;
         if self.state.busy || self.state.smart_care_pending > 0 {
             self.state.cancel_busy();
             self.state.status_message = self.state.locale.t().status_scan_cancelled.to_string();
@@ -318,10 +373,21 @@ impl CleanUpApp {
     }
 
     /// Coordinated unified Smart Care scan across Cleanup, Applications/Orphans,
-    /// Doctor host health, and LaunchAgents using a single shared cancellation token.
+    /// Doctor host health, LaunchAgents, and abnormal process/log monitor using a shared cancel token.
     pub fn trigger_smart_care_scan(&mut self, cx: &mut Context<Self>) {
+        if let Some(tok) = self.monitor_cancel_token.take() {
+            tok.store(true, Ordering::Relaxed);
+        }
         let cancel = workers::replace_cancel_token(&mut self.cancel_token);
-        self.state.begin_smart_care(4);
+        let agent_labels: Vec<String> = self
+            .state
+            .launch_agents
+            .iter()
+            .map(|a| a.label.clone())
+            .collect();
+        self.state.monitor_loading = true;
+        self.last_monitor_poll = Instant::now();
+        self.state.begin_smart_care(5);
         workers::spawn_smart_scan(
             Arc::clone(&self.gate),
             self.state.config.clone(),
@@ -330,7 +396,7 @@ impl CleanUpApp {
         );
         workers::spawn_load_apps_and_orphans(
             Arc::clone(&self.gate),
-            cancel,
+            Arc::clone(&cancel),
             self.tx.clone(),
         );
         workers::spawn_run_doctor(
@@ -339,6 +405,33 @@ impl CleanUpApp {
             self.tx.clone(),
         );
         workers::spawn_load_launch_agents(self.state.home.clone(), self.tx.clone());
+        workers::spawn_monitor_scan(
+            self.state.home.clone(),
+            MonitorConfig::default(),
+            agent_labels,
+            cancel,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub fn trigger_monitor_scan(&mut self, cx: &mut Context<Self>) {
+        let cancel = workers::replace_cancel_token(&mut self.monitor_cancel_token);
+        let agent_labels: Vec<String> = self
+            .state
+            .launch_agents
+            .iter()
+            .map(|a| a.label.clone())
+            .collect();
+        self.state.monitor_loading = true;
+        self.last_monitor_poll = Instant::now();
+        workers::spawn_monitor_scan(
+            self.state.home.clone(),
+            MonitorConfig::default(),
+            agent_labels,
+            cancel,
+            self.tx.clone(),
+        );
         cx.notify();
     }
 
@@ -481,6 +574,7 @@ impl CleanUpApp {
             NavSection::SmartCare => self.trigger_smart_care_scan(cx),
             NavSection::Cleanup => self.trigger_smart_scan(cx),
             NavSection::Performance => {
+                self.trigger_monitor_scan(cx);
                 self.trigger_load_launch_agents(cx);
                 self.trigger_run_doctor(cx);
             }
@@ -649,6 +743,11 @@ impl CleanUpApp {
                     .begin_busy(self.state.locale.fmt_busy_toggle_agent(enable, &label));
                 workers::spawn_toggle_launch_agent(home, label, plist_path, enable, tx);
             }
+            GuiAction::TerminateProcess { pid, name, force } => {
+                self.state
+                    .begin_busy(self.state.locale.fmt_busy_terminate_process(force, &name));
+                workers::spawn_terminate_process(pid, name, force, tx);
+            }
         }
         cx.notify();
     }
@@ -701,7 +800,14 @@ impl CleanUpApp {
                 })
                 .unwrap_or(0),
             NavSection::Cleanup => self.state.filtered_smart_candidate_indices().len(),
-            NavSection::Performance => self.state.launch_agents.len(),
+            NavSection::Performance => {
+                let alerts = self.state.monitor_alert_count();
+                if alerts > 0 {
+                    alerts
+                } else {
+                    self.state.launch_agents.len()
+                }
+            }
             NavSection::Applications => self.state.installed_apps.len() + self.state.orphans.len(),
             NavSection::MyClutter => {
                 let dup_groups = self
@@ -1151,10 +1257,13 @@ impl CleanUpApp {
         let locale = self.state.locale;
         let t = locale.t();
         let is_perm = modal.is_permanent();
+        let is_terminate = matches!(modal.action, GuiAction::TerminateProcess { .. });
         let (badge_fg, badge_bg) = match modal.action {
             GuiAction::RestoreTransaction(_) => (c(ACCENT_BLUE), ca(0x3b82f626)),
             GuiAction::RunMaintenance(_) => (c(TIER_MOD), ca(TIER_MOD_SOFT)),
             GuiAction::ToggleLaunchAgent { .. } => (c(GRAD_PERFORMANCE.0), ca(0x6366f126)),
+            GuiAction::TerminateProcess { force: true, .. } => (c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
+            GuiAction::TerminateProcess { force: false, .. } => (c(TIER_MOD), ca(TIER_MOD_SOFT)),
             _ if is_perm => (c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
             _ => (c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
         };
@@ -1164,11 +1273,14 @@ impl CleanUpApp {
             GuiAction::RunMaintenance(_) => t.confirm_run_cmd_btn,
             GuiAction::ToggleLaunchAgent { enable: true, .. } => t.common_enable,
             GuiAction::ToggleLaunchAgent { enable: false, .. } => t.common_disable,
+            GuiAction::TerminateProcess { force: true, .. } => t.mon_btn_force_quit,
+            GuiAction::TerminateProcess { force: false, .. } => t.mon_btn_quit,
             _ if is_perm => t.confirm_delete_perm_btn,
             _ => t.confirm_move_trash_btn,
         };
         let confirm_variant = match modal.action {
             GuiAction::ToggleLaunchAgent { enable: false, .. } => ButtonVariant::Danger,
+            GuiAction::TerminateProcess { .. } => ButtonVariant::Danger,
             _ if is_perm => ButtonVariant::Danger,
             _ => ButtonVariant::Primary,
         };
@@ -1209,41 +1321,43 @@ impl CleanUpApp {
                     .text_color(c(TEXT_SECONDARY))
                     .child(modal.summary.clone()),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .p_2p5()
-                    .rounded_md()
-                    .bg(c(BG_INPUT))
-                    .border_1()
-                    .border_color(ca(BORDER_SUBTLE))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c(TEXT_PRIMARY))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!(
-                                "{}: {}",
-                                t.confirm_items,
-                                format_count(modal.item_count as u64)
-                            )),
-                    )
-                    .when(modal.total_alloc_bytes > 0, |el| {
-                        el.child(
+            .when(!is_terminate, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(c(BG_INPUT))
+                        .border_1()
+                        .border_color(ca(BORDER_SUBTLE))
+                        .child(
                             div()
                                 .text_xs()
                                 .text_color(c(TEXT_PRIMARY))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(format!(
                                     "{}: {}",
-                                    t.confirm_size_apfs,
-                                    format_bytes(modal.total_alloc_bytes)
+                                    t.confirm_items,
+                                    format_count(modal.item_count as u64)
                                 )),
                         )
-                    }),
-            );
+                        .when(modal.total_alloc_bytes > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "{}: {}",
+                                        t.confirm_size_apfs,
+                                        format_bytes(modal.total_alloc_bytes)
+                                    )),
+                            )
+                        }),
+                )
+            });
 
         if !modal.preview_paths.is_empty() {
             let mut preview = div()
@@ -1278,7 +1392,7 @@ impl CleanUpApp {
             card = card.child(preview);
         }
 
-        if is_perm {
+        if is_perm && !is_terminate {
             card = card.child(
                 div()
                     .px_3()

@@ -12,6 +12,7 @@ use crate::state::{
 use ocu_core::apps::FootprintKind;
 use ocu_core::executor::ExecutionMode;
 use ocu_core::maintenance::MaintenanceAction;
+use ocu_core::monitor::{AlertSeverity, LogEventKind, ProcessAnomalyKind, RecommendationId};
 use ocu_core::rules::RuleCategory;
 use ocu_safety::SafetyTier;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1133,7 +1134,383 @@ impl Locale {
             crate::state::GuiAction::RestoreTransaction(_) => t.badge_restore,
             crate::state::GuiAction::RunMaintenance(_) => t.badge_maintenance,
             crate::state::GuiAction::ToggleLaunchAgent { .. } => t.badge_launch_agent,
+            crate::state::GuiAction::TerminateProcess { force: true, .. } => t.badge_force_quit,
+            crate::state::GuiAction::TerminateProcess { force: false, .. } => t.badge_quit_proc,
             _ => self.mode_badge_trash(mode),
+        }
+    }
+
+    pub fn severity_label(self, sev: AlertSeverity) -> &'static str {
+        let t = self.t();
+        match sev {
+            AlertSeverity::Critical => t.mon_sev_crit,
+            AlertSeverity::Warning => t.mon_sev_warn,
+            AlertSeverity::Info => t.mon_sev_info,
+        }
+    }
+
+    pub fn anomaly_label(self, kind: ProcessAnomalyKind) -> &'static str {
+        let t = self.t();
+        match kind {
+            ProcessAnomalyKind::HighCpu => t.mon_anom_cpu,
+            ProcessAnomalyKind::HighMemory => t.mon_anom_mem,
+            ProcessAnomalyKind::Zombie => t.mon_anom_zombie,
+            ProcessAnomalyKind::UninterruptibleHang => t.mon_anom_hang,
+            ProcessAnomalyKind::ErrorStorm => t.mon_anom_err_storm,
+        }
+    }
+
+    pub fn log_kind_label(self, kind: LogEventKind) -> &'static str {
+        let t = self.t();
+        match kind {
+            LogEventKind::Crash => t.mon_log_crash,
+            LogEventKind::HangOrSpin => t.mon_log_hang,
+            LogEventKind::CpuResource => t.mon_log_cpu,
+            LogEventKind::DiskWrites => t.mon_log_disk,
+            LogEventKind::Wakeups => t.mon_log_wakeups,
+            LogEventKind::MemoryJetsam => t.mon_log_jetsam,
+            LogEventKind::UnifiedError => t.mon_log_burst,
+        }
+    }
+
+    pub fn recommendation_title(self, id: RecommendationId) -> &'static str {
+        match (self, id) {
+            (Self::En, RecommendationId::InspectOrQuitHighCpu) => "Check work or quit runaway process",
+            (Self::ZhCn, RecommendationId::InspectOrQuitHighCpu) => "检查任务或退出异常高占用进程",
+            (Self::Ja, RecommendationId::InspectOrQuitHighCpu) => "処理を確認するか高負荷プロセスを終了",
+            (Self::Ko, RecommendationId::InspectOrQuitHighCpu) => "작업 확인 또는 고부하 프로세스 종료",
+            (Self::Es, RecommendationId::InspectOrQuitHighCpu) => "Revisar o cerrar el proceso",
+
+            (Self::En, RecommendationId::RestartOrResetHighMemory) => "Restart app to reclaim memory",
+            (Self::ZhCn, RecommendationId::RestartOrResetHighMemory) => "重启应用以释放内存",
+            (Self::Ja, RecommendationId::RestartOrResetHighMemory) => "アプリを再起動してメモリを解放",
+            (Self::Ko, RecommendationId::RestartOrResetHighMemory) => "앱을 재시작하여 메모리 회수",
+            (Self::Es, RecommendationId::RestartOrResetHighMemory) => "Reiniciar la app para liberar memoria",
+
+            (Self::En, RecommendationId::InspectZombieParent) => "Restart parent app to clear zombie",
+            (Self::ZhCn, RecommendationId::InspectZombieParent) => "重启父进程以清理僵尸进程",
+            (Self::Ja, RecommendationId::InspectZombieParent) => "親アプリを再起動してゾンビを回収",
+            (Self::Ko, RecommendationId::InspectZombieParent) => "부모 앱 재시작으로 좀비 정리",
+            (Self::Es, RecommendationId::InspectZombieParent) => "Reiniciar la app padre",
+
+            (Self::En, RecommendationId::CheckDiskOrNetworkForHang) => "Check blocked disk or network mount",
+            (Self::ZhCn, RecommendationId::CheckDiskOrNetworkForHang) => "检查磁盘或网络挂载是否卡顿",
+            (Self::Ja, RecommendationId::CheckDiskOrNetworkForHang) => "ディスクやネットワーク接続を確認",
+            (Self::Ko, RecommendationId::CheckDiskOrNetworkForHang) => "디스크·네트워크 마운트 지연 확인",
+            (Self::Es, RecommendationId::CheckDiskOrNetworkForHang) => "Revisar disco o unidad de red",
+
+            (Self::En, RecommendationId::SpotlightReindexHint) => "Exclude build folders from Spotlight",
+            (Self::ZhCn, RecommendationId::SpotlightReindexHint) => "等待索引完成或排除构建目录",
+            (Self::Ja, RecommendationId::SpotlightReindexHint) => "Spotlight の除外にビルドフォルダを追加",
+            (Self::Ko, RecommendationId::SpotlightReindexHint) => "Spotlight 제외 목록에 빌드 폴더 추가",
+            (Self::Es, RecommendationId::SpotlightReindexHint) => "Excluir carpetas de build en Spotlight",
+
+            (Self::En, RecommendationId::ClearAppCachesOrReset) => "Clear app caches or reset app data",
+            (Self::ZhCn, RecommendationId::ClearAppCachesOrReset) => "清理应用缓存或重置应用数据",
+            (Self::Ja, RecommendationId::ClearAppCachesOrReset) => "キャッシュ削除またはアプリ設定リセット",
+            (Self::Ko, RecommendationId::ClearAppCachesOrReset) => "앱 캐시 삭제 또는 데이터 초기화",
+            (Self::Es, RecommendationId::ClearAppCachesOrReset) => "Limpiar cachés o restablecer la app",
+
+            (Self::En, RecommendationId::CheckCrashLogsAndUpdateApp) => "Update app & inspect crash report",
+            (Self::ZhCn, RecommendationId::CheckCrashLogsAndUpdateApp) => "更新应用并查看崩溃报告",
+            (Self::Ja, RecommendationId::CheckCrashLogsAndUpdateApp) => "アプリ更新とクラッシュレポート確認",
+            (Self::Ko, RecommendationId::CheckCrashLogsAndUpdateApp) => "앱 업데이트 및 크래시 리포트 확인",
+            (Self::Es, RecommendationId::CheckCrashLogsAndUpdateApp) => "Actualizar app y ver informe",
+
+            (Self::En, RecommendationId::ReduceOpenTabsOrHelpers) => "Close heavy browser tabs or helpers",
+            (Self::ZhCn, RecommendationId::ReduceOpenTabsOrHelpers) => "关闭高占用标签页或扩展",
+            (Self::Ja, RecommendationId::ReduceOpenTabsOrHelpers) => "重いタブ・拡張機能・ヘルパーを閉じる",
+            (Self::Ko, RecommendationId::ReduceOpenTabsOrHelpers) => "무거운 탭·확장 프로그램 정리",
+            (Self::Es, RecommendationId::ReduceOpenTabsOrHelpers) => "Cerrar pestañas o extensiones pesadas",
+
+            (Self::En, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "Close heavy apps to relieve memory",
+            (Self::ZhCn, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "关闭大型应用以缓解内存压力",
+            (Self::Ja, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "重いアプリを終了してメモリ圧迫を軽減",
+            (Self::Ko, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "메모리 압박 완화를 위해 무거운 앱 종료",
+            (Self::Es, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "Cerrar apps pesadas por memoria",
+
+            (Self::En, RecommendationId::DisableFaultyLaunchAgent) => "Disable matching user LaunchAgent",
+            (Self::ZhCn, RecommendationId::DisableFaultyLaunchAgent) => "禁用或排查对应 LaunchAgent",
+            (Self::Ja, RecommendationId::DisableFaultyLaunchAgent) => "該当する LaunchAgent を無効化・確認",
+            (Self::Ko, RecommendationId::DisableFaultyLaunchAgent) => "관련 사용자 LaunchAgent 비활성화",
+            (Self::Es, RecommendationId::DisableFaultyLaunchAgent) => "Desactivar LaunchAgent asociado",
+
+            (Self::En, RecommendationId::InspectSystemDaemonErrorBurst) => "Monitor system daemon (do not kill)",
+            (Self::ZhCn, RecommendationId::InspectSystemDaemonErrorBurst) => "观察系统守护进程（切勿强杀）",
+            (Self::Ja, RecommendationId::InspectSystemDaemonErrorBurst) => "システムデーモンを様子見（強制終了不可）",
+            (Self::Ko, RecommendationId::InspectSystemDaemonErrorBurst) => "시스템 데몬 관찰 (강제 종료 금지)",
+            (Self::Es, RecommendationId::InspectSystemDaemonErrorBurst) => "Vigilar demonio (no forzar cierre)",
+
+            (Self::En, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "Free disk space or thin snapshots",
+            (Self::ZhCn, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "清理磁盘空间或瘦身本地快照",
+            (Self::Ja, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "空き容量確保またはスナップショット削減",
+            (Self::Ko, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "디스크 공간 확보 및 스냅샷 정리",
+            (Self::Es, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "Liberar espacio o reducir instantáneas",
+        }
+    }
+
+    pub fn recommendation_steps(self, id: RecommendationId) -> &'static str {
+        match (self, id) {
+            (Self::En, RecommendationId::InspectOrQuitHighCpu) => "Check active tasks inside the app. Quit cleanly, or Force Quit only if unresponsive.",
+            (Self::ZhCn, RecommendationId::InspectOrQuitHighCpu) => "先查看应用是否正在执行重任务；如已卡死，可安全退出（无响应再强制退出）。",
+            (Self::Ja, RecommendationId::InspectOrQuitHighCpu) => "処理状況を確認し、応答がない場合のみ強制終了してください。",
+            (Self::Ko, RecommendationId::InspectOrQuitHighCpu) => "진행 작업을 확인하고 응답이 없을 때만 강제 종료하세요.",
+            (Self::Es, RecommendationId::InspectOrQuitHighCpu) => "Comprueba su actividad y ciérrala solo si no responde.",
+
+            (Self::En, RecommendationId::RestartOrResetHighMemory) => "Close unused documents or restart the app to release leaked memory.",
+            (Self::ZhCn, RecommendationId::RestartOrResetHighMemory) => "关闭未使用的文档或重启应用以释放内存；持续增长可清理缓存。",
+            (Self::Ja, RecommendationId::RestartOrResetHighMemory) => "不要な文書を閉じて再起動するか、キャッシュを整理してください。",
+            (Self::Ko, RecommendationId::RestartOrResetHighMemory) => "문서를 닫고 앱을 재시작하거나 캐시를 정리하세요.",
+            (Self::Es, RecommendationId::RestartOrResetHighMemory) => "Cierra documentos o reinicia la app para liberar memoria.",
+
+            (Self::En, RecommendationId::InspectZombieParent) => "Zombie processes wait on their parent (PPID). Restart the parent app to clear it.",
+            (Self::ZhCn, RecommendationId::InspectZombieParent) => "僵尸进程不占资源，重启其父进程（PPID）即可回收。",
+            (Self::Ja, RecommendationId::InspectZombieParent) => "ゾンビは親プロセス(PPID)の回収待ちです。親を再起動してください。",
+            (Self::Ko, RecommendationId::InspectZombieParent) => "좀비는 부모(PPID) 종료 대기 상태입니다. 부모 앱을 재시작하세요.",
+            (Self::Es, RecommendationId::InspectZombieParent) => "Reinicia la app padre (PPID) para liberar el proceso zombi.",
+
+            (Self::En, RecommendationId::CheckDiskOrNetworkForHang) => "Uninterruptible sleep (U) usually means blocked disk or network I/O.",
+            (Self::ZhCn, RecommendationId::CheckDiskOrNetworkForHang) => "不可中断睡眠（U）通常由外置盘或网络卷 I/O 阻塞引起，请先排查连接。",
+            (Self::Ja, RecommendationId::CheckDiskOrNetworkForHang) => "U状態はディスクやネットワークI/O待ちが原因です。接続を確認してください。",
+            (Self::Ko, RecommendationId::CheckDiskOrNetworkForHang) => "U 상태는 디스크나 네트워크 I/O 지연입니다. 연결을 확인하세요.",
+            (Self::Es, RecommendationId::CheckDiskOrNetworkForHang) => "El estado U suele indicar bloqueo de disco o red.",
+
+            (Self::En, RecommendationId::SpotlightReindexHint) => "Add target/node_modules build folders to Spotlight Privacy if indexing loops.",
+            (Self::ZhCn, RecommendationId::SpotlightReindexHint) => "大型构建后 Spotlight 会短暂飙高；若反复触发，可将构建目录加入聚焦隐私排除。",
+            (Self::Ja, RecommendationId::SpotlightReindexHint) => "索引ループ時は target や node_modules を Spotlight プライバシーに追加してください。",
+            (Self::Ko, RecommendationId::SpotlightReindexHint) => "인덱싱이 반복되면 빌드 폴더를 Spotlight 개인정보 제외에 추가하세요.",
+            (Self::Es, RecommendationId::SpotlightReindexHint) => "Añade carpetas de compilación a Privacidad de Spotlight.",
+
+            (Self::En, RecommendationId::ClearAppCachesOrReset) => "Run Cleanup to clear stale caches via Trash, or reset app data in Applications.",
+            (Self::ZhCn, RecommendationId::ClearAppCachesOrReset) => "打开“垃圾清理”安全移至废纸篓，或在“应用程序”中重置该应用缓存。",
+            (Self::Ja, RecommendationId::ClearAppCachesOrReset) => "「クリーンアップ」でキャッシュ削除するか「アプリ」で設定を初期化してください。",
+            (Self::Ko, RecommendationId::ClearAppCachesOrReset) => "‘정리’에서 캐시를 비우거나 ‘응용 프로그램’에서 초기화하세요.",
+            (Self::Es, RecommendationId::ClearAppCachesOrReset) => "Usa Limpieza o restablece la caché desde Aplicaciones.",
+
+            (Self::En, RecommendationId::CheckCrashLogsAndUpdateApp) => "Reveal the report, update the app, or reset its preferences/caches in Applications.",
+            (Self::ZhCn, RecommendationId::CheckCrashLogsAndUpdateApp) => "可先定位报告文件，升级应用版本或在“应用程序”中清理其缓存/配置。",
+            (Self::Ja, RecommendationId::CheckCrashLogsAndUpdateApp) => "レポートを確認し、アプリ更新またはキャッシュ初期化を試してください。",
+            (Self::Ko, RecommendationId::CheckCrashLogsAndUpdateApp) => "리포트를 확인하고 앱을 업데이트하거나 캐시를 초기화하세요.",
+            (Self::Es, RecommendationId::CheckCrashLogsAndUpdateApp) => "Revisa el informe, actualiza la app o restablece su caché.",
+
+            (Self::En, RecommendationId::ReduceOpenTabsOrHelpers) => "Browser/Electron renderer helpers grow fast. Close idle tabs or heavy extensions.",
+            (Self::ZhCn, RecommendationId::ReduceOpenTabsOrHelpers) => "浏览器和 Electron 渲染进程容易累积占用，建议关闭闲置标签页或异常扩展。",
+            (Self::Ja, RecommendationId::ReduceOpenTabsOrHelpers) => "不要なタブや拡張機能を閉じると CPU・メモリを大幅に減らせます。",
+            (Self::Ko, RecommendationId::ReduceOpenTabsOrHelpers) => "유휴 탭이나 무거운 확장 프로그램을 닫으면 사용량이 줄어듭니다.",
+            (Self::Es, RecommendationId::ReduceOpenTabsOrHelpers) => "Cierra pestañas inactivas o extensiones de alto consumo.",
+
+            (Self::En, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "Jetsam fired under memory pressure. Quit unused heavy apps (do not run purge).",
+            (Self::ZhCn, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "系统因内存压力触发 Jetsam；请关闭不用的大型应用（无需强制 purge）。",
+            (Self::Ja, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "メモリ不足で Jetsam が発生しました。重いアプリを終了してください。",
+            (Self::Ko, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "메모리 부족으로 Jetsam이 발생했습니다. 사용하지 않는 앱을 종료하세요.",
+            (Self::Es, RecommendationId::CheckMemoryPressureCloseHeavyApps) => "Jetsam actuó por falta de memoria. Cierra apps que no uses.",
+
+            (Self::En, RecommendationId::DisableFaultyLaunchAgent) => "Open LaunchAgents & Maintenance to disable this background item if unused.",
+            (Self::ZhCn, RecommendationId::DisableFaultyLaunchAgent) => "若不再需要该后台组件，可前往“启动代理与维护”将其安全禁用。",
+            (Self::Ja, RecommendationId::DisableFaultyLaunchAgent) => "不要な場合は「起動エージェントと保守」から安全に無効化できます。",
+            (Self::Ko, RecommendationId::DisableFaultyLaunchAgent) => "불필요하다면 ‘실행 에이전트 및 유지관리’에서 안전하게 끄세요.",
+            (Self::Es, RecommendationId::DisableFaultyLaunchAgent) => "Ve a LaunchAgents y Mantenimiento para desactivarlo.",
+
+            (Self::En, RecommendationId::InspectSystemDaemonErrorBurst) => "Short bursts are often transient. Do not kill root daemons; reboot or update macOS if persistent.",
+            (Self::ZhCn, RecommendationId::InspectSystemDaemonErrorBurst) => "系统守护进程的短暂报错多为正常波动，切勿强制结束；若持续刷屏请重启或更新 macOS。",
+            (Self::Ja, RecommendationId::InspectSystemDaemonErrorBurst) => "一時的なエラーは問題ないことが多いです。継続時は再起動や OS 更新を行ってください。",
+            (Self::Ko, RecommendationId::InspectSystemDaemonErrorBurst) => "일시적 오류는 흔합니다. 지속되면 재시동하거나 macOS를 업데이트하세요.",
+            (Self::Es, RecommendationId::InspectSystemDaemonErrorBurst) => "Suelen ser transitorios. Si persisten, reinicia o actualiza macOS.",
+
+            (Self::En, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "Run Cleanup or thin local Time Machine snapshots in LaunchAgents & Maintenance.",
+            (Self::ZhCn, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "运行“垃圾清理”或在“启动代理与维护”中瘦身本地 Time Machine 快照。",
+            (Self::Ja, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "「クリーンアップ」またはスナップショット削減で空き容量を確保してください。",
+            (Self::Ko, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "‘정리’ 또는 로컬 스냅샷 정리로 여유 공간을 확보하세요.",
+            (Self::Es, RecommendationId::ThinSnapshotsOrFreeDiskSpace) => "Ejecuta Limpieza o reduce instantáneas locales de APFS.",
+        }
+    }
+
+    pub fn fmt_status_monitor_done(self, procs: usize, logs: usize, ms: u64) -> String {
+        match self {
+            Self::En => format!("Monitor: {procs} abnormal process(es), {logs} error log group(s) ({ms} ms)."),
+            Self::ZhCn => format!("监控完成：{procs} 个异常进程，{logs} 组错误日志（{ms} ms）。"),
+            Self::Ja => format!("監視完了：異常プロセス {procs} 件・エラーログ {logs} 件（{ms} ms）。"),
+            Self::Ko => format!("모니터링 완료: 이상 프로세스 {procs}개, 오류 로그 {logs}건 ({ms} ms)."),
+            Self::Es => format!("Monitor: {procs} proceso(s) anómalo(s), {logs} registro(s) ({ms} ms)."),
+        }
+    }
+
+    pub fn fmt_confirm_terminate_title(self, force: bool, name: &str) -> String {
+        match (self, force) {
+            (Self::En, false) => format!("Quit {name}?"),
+            (Self::En, true) => format!("Force Quit {name}?"),
+            (Self::ZhCn, false) => format!("退出 {name}？"),
+            (Self::ZhCn, true) => format!("强制退出 {name}？"),
+            (Self::Ja, false) => format!("{name} を終了しますか？"),
+            (Self::Ja, true) => format!("{name} を強制終了しますか？"),
+            (Self::Ko, false) => format!("{name}을(를) 종료하시겠습니까?"),
+            (Self::Ko, true) => format!("{name}을(를) 강제 종료하시겠습니까?"),
+            (Self::Es, false) => format!("¿Salir de {name}?"),
+            (Self::Es, true) => format!("¿Forzar salida de {name}?"),
+        }
+    }
+
+    pub fn fmt_confirm_terminate_summary(self, force: bool, name: &str, pid: i32, detail: &str) -> String {
+        match (self, force) {
+            (Self::En, false) => format!("Send SIGTERM to {name} (PID {pid}) so it can close cleanly. {detail}"),
+            (Self::En, true) => format!("Send SIGKILL to {name} (PID {pid}). Unsaved work in this app may be lost. {detail}"),
+            (Self::ZhCn, false) => format!("向 {name}（PID {pid}）发送 SIGTERM 以安全退出。{detail}"),
+            (Self::ZhCn, true) => format!("向 {name}（PID {pid}）发送 SIGKILL。未保存的内容可能会丢失。{detail}"),
+            (Self::Ja, false) => format!("{name}（PID {pid}）に SIGTERM を送信して終了します。{detail}"),
+            (Self::Ja, true) => format!("{name}（PID {pid}）に SIGKILL を送信します。未保存の内容は失われます。{detail}"),
+            (Self::Ko, false) => format!("{name} (PID {pid})에 SIGTERM을 보내 정상 종료합니다. {detail}"),
+            (Self::Ko, true) => format!("{name} (PID {pid})에 SIGKILL을 보냅니다. 저장되지 않은 작업이 손실됩니다. {detail}"),
+            (Self::Es, false) => format!("Enviar SIGTERM a {name} (PID {pid}) para cerrarla limpiamente. {detail}"),
+            (Self::Es, true) => format!("Enviar SIGKILL a {name} (PID {pid}). Puede perderse trabajo sin guardar. {detail}"),
+        }
+    }
+
+    pub fn fmt_busy_terminate_process(self, force: bool, name: &str) -> String {
+        match (self, force) {
+            (Self::En, false) => format!("Quitting {name}..."),
+            (Self::En, true) => format!("Force quitting {name}..."),
+            (Self::ZhCn, false) => format!("正在退出 {name}..."),
+            (Self::ZhCn, true) => format!("正在强制退出 {name}..."),
+            (Self::Ja, false) => format!("{name} を終了しています..."),
+            (Self::Ja, true) => format!("{name} を強制終了しています..."),
+            (Self::Ko, false) => format!("{name} 종료 중..."),
+            (Self::Ko, true) => format!("{name} 강제 종료 중..."),
+            (Self::Es, false) => format!("Cerrando {name}..."),
+            (Self::Es, true) => format!("Forzando cierre de {name}..."),
+        }
+    }
+
+    pub fn fmt_status_process_terminated(self, force: bool, name: &str, pid: i32) -> String {
+        match (self, force) {
+            (Self::En, false) => format!("Sent SIGTERM to {name} (PID {pid})."),
+            (Self::En, true) => format!("Sent SIGKILL to {name} (PID {pid})."),
+            (Self::ZhCn, false) => format!("已向 {name}（PID {pid}）发送退出信号（SIGTERM）。"),
+            (Self::ZhCn, true) => format!("已向 {name}（PID {pid}）发送强制退出信号（SIGKILL）。"),
+            (Self::Ja, false) => format!("{name}（PID {pid}）に SIGTERM を送信しました。"),
+            (Self::Ja, true) => format!("{name}（PID {pid}）に SIGKILL を送信しました。"),
+            (Self::Ko, false) => format!("{name} (PID {pid})에 SIGTERM을 전송했습니다."),
+            (Self::Ko, true) => format!("{name} (PID {pid})에 SIGKILL을 전송했습니다."),
+            (Self::Es, false) => format!("SIGTERM enviado a {name} (PID {pid})."),
+            (Self::Es, true) => format!("SIGKILL enviado a {name} (PID {pid})."),
+        }
+    }
+
+    pub fn fmt_perf_monitor_meta(self, scanned: usize, diag: usize, log_events: u64, mins: u32) -> String {
+        match self {
+            Self::En => format!("{scanned} procs • {diag} reports • {log_events} logs ({mins}m)"),
+            Self::ZhCn => format!("{scanned} 进程 • {diag} 报告 • {log_events} 日志（{mins}m）"),
+            Self::Ja => format!("{scanned} プロセス • {diag} レポート • {log_events} ログ（{mins}分）"),
+            Self::Ko => format!("프로세스 {scanned} • 리포트 {diag} • 로그 {log_events} ({mins}분)"),
+            Self::Es => format!("{scanned} procs • {diag} inf. • {log_events} logs ({mins}m)"),
+        }
+    }
+
+    pub fn fmt_sc_tile_perf_alerts(self, crit: usize, warn: usize) -> String {
+        match self {
+            Self::En => format!("{crit} critical • {warn} warning"),
+            Self::ZhCn => format!("{crit} 严重 • {warn} 警告"),
+            Self::Ja => format!("重大 {crit} 件 • 警告 {warn} 件"),
+            Self::Ko => format!("심각 {crit}건 • 경고 {warn}건"),
+            Self::Es => format!("{crit} crítico(s) • {warn} aviso(s)"),
+        }
+    }
+
+    pub fn fmt_sc_tile_perf_alerts_sub(self, procs: usize, logs: usize, agents: usize) -> String {
+        match self {
+            Self::En => format!("{procs} abnormal proc(s) • {logs} log(s) • {agents} agent(s)"),
+            Self::ZhCn => format!("{procs} 个异常进程 • {logs} 条日志 • {agents} 个代理"),
+            Self::Ja => format!("異常 {procs} • ログ {logs} • 項目 {agents}"),
+            Self::Ko => format!("이상 {procs} • 로그 {logs} • 에이전트 {agents}"),
+            Self::Es => format!("{procs} proc. • {logs} logs • {agents} agentes"),
+        }
+    }
+
+    pub fn fmt_mon_events_badge(self, count: u64, faults: u64) -> String {
+        if faults > 0 {
+            match self {
+                Self::En => format!("×{count} ({faults} fault)"),
+                Self::ZhCn => format!("×{count}（{faults} 故障）"),
+                Self::Ja => format!("×{count}（障害 {faults}）"),
+                Self::Ko => format!("×{count} (오류 {faults})"),
+                Self::Es => format!("×{count} ({faults} fallo)"),
+            }
+        } else {
+            format!("×{count}")
+        }
+    }
+
+    pub fn fmt_mon_process_summary(
+        self,
+        proc_item: &ocu_core::monitor::AbnormalProcess,
+    ) -> String {
+        use ocu_core::monitor::ProcessAnomalyKind;
+        let mem = crate::state::format_bytes(proc_item.rss_bytes);
+        match proc_item.anomaly {
+            ProcessAnomalyKind::Zombie => match self {
+                Self::En => format!(
+                    "Zombie state ({}) waiting on parent PID {}",
+                    proc_item.state, proc_item.ppid
+                ),
+                Self::ZhCn => format!(
+                    "僵尸状态（{}），等待父进程 PID {} 回收",
+                    proc_item.state, proc_item.ppid
+                ),
+                Self::Ja => format!(
+                    "ゾンビ状態（{}）、親プロセス PID {} の回収待ち",
+                    proc_item.state, proc_item.ppid
+                ),
+                Self::Ko => format!(
+                    "좀비 상태 ({}) — 부모 프로세스 PID {} 대기 중",
+                    proc_item.state, proc_item.ppid
+                ),
+                Self::Es => format!(
+                    "Estado zombi ({}) esperando al proceso padre PID {}",
+                    proc_item.state, proc_item.ppid
+                ),
+            },
+            ProcessAnomalyKind::UninterruptibleHang => match self {
+                Self::En => format!("Uninterruptible I/O wait (state {})", proc_item.state),
+                Self::ZhCn => format!("不可中断 I/O 等待（状态 {}）", proc_item.state),
+                Self::Ja => format!("割り込み不可の I/O 待機（状態 {}）", proc_item.state),
+                Self::Ko => format!("인터럽트 불가 I/O 대기 (상태 {})", proc_item.state),
+                Self::Es => format!("Espera de E/S ininterrumpible (estado {})", proc_item.state),
+            },
+            ProcessAnomalyKind::HighCpu => {
+                format!("CPU {:.1}% • RAM {mem}", proc_item.cpu_percent)
+            }
+            ProcessAnomalyKind::HighMemory => format!(
+                "RAM {mem} ({:.1}%) • CPU {:.1}%",
+                proc_item.memory_percent, proc_item.cpu_percent
+            ),
+            ProcessAnomalyKind::ErrorStorm => {
+                let c = proc_item.recent_crash_count;
+                let e = proc_item.recent_error_count;
+                if c > 0 && e > 0 {
+                    match self {
+                        Self::En => format!("{c} crash/hang report(s) and {e} recent error/fault log(s)"),
+                        Self::ZhCn => format!("{c} 份崩溃/卡死报告，{e} 条近期错误/故障日志"),
+                        Self::Ja => format!("クラッシュ/応答なし {c} 件・最近のエラー/障害 {e} 件"),
+                        Self::Ko => format!("충돌/응답 없음 {c}건 · 최근 오류/장애 로그 {e}건"),
+                        Self::Es => format!("{c} informe(s) de fallo/bloqueo y {e} registro(s) de error"),
+                    }
+                } else if c > 0 {
+                    match self {
+                        Self::En => format!("{c} recent crash/hang report(s)"),
+                        Self::ZhCn => format!("{c} 份近期崩溃/卡死报告"),
+                        Self::Ja => format!("最近のクラッシュ/応答なし {c} 件"),
+                        Self::Ko => format!("최근 충돌/응답 없음 보고서 {c}건"),
+                        Self::Es => format!("{c} informe(s) reciente(s) de fallo/bloqueo"),
+                    }
+                } else {
+                    match self {
+                        Self::En => format!("{e} recent error/fault log(s)"),
+                        Self::ZhCn => format!("{e} 条近期错误/故障日志"),
+                        Self::Ja => format!("最近のエラー/障害ログ {e} 件"),
+                        Self::Ko => format!("최근 오류/장애 로그 {e}건"),
+                        Self::Es => format!("{e} registro(s) reciente(s) de error/fallo"),
+                    }
+                }
+            }
         }
     }
 
@@ -1953,6 +2330,8 @@ pub struct Strings {
     pub badge_restore: &'static str,
     pub badge_maintenance: &'static str,
     pub badge_launch_agent: &'static str,
+    pub badge_quit_proc: &'static str,
+    pub badge_force_quit: &'static str,
 
     // Confirmation modal
     pub confirm_items: &'static str,
@@ -2065,6 +2444,47 @@ pub struct Strings {
     pub perf_task_ql_desc: &'static str,
     pub perf_why_title: &'static str,
     pub perf_why_body: &'static str,
+    pub mon_tab_activity: &'static str,
+    pub mon_tab_agents: &'static str,
+    pub mon_live_on: &'static str,
+    pub mon_live_off: &'static str,
+    pub mon_procs_title: &'static str,
+    pub mon_logs_title: &'static str,
+    pub mon_flt_all: &'static str,
+    pub mon_flt_crit: &'static str,
+    pub mon_flt_res: &'static str,
+    pub mon_flt_hang: &'static str,
+    pub mon_flt_crash: &'static str,
+    pub mon_flt_burst: &'static str,
+    pub mon_sev_crit: &'static str,
+    pub mon_sev_warn: &'static str,
+    pub mon_sev_info: &'static str,
+    pub mon_anom_cpu: &'static str,
+    pub mon_anom_mem: &'static str,
+    pub mon_anom_zombie: &'static str,
+    pub mon_anom_hang: &'static str,
+    pub mon_anom_err_storm: &'static str,
+    pub mon_log_crash: &'static str,
+    pub mon_log_hang: &'static str,
+    pub mon_log_cpu: &'static str,
+    pub mon_log_disk: &'static str,
+    pub mon_log_wakeups: &'static str,
+    pub mon_log_jetsam: &'static str,
+    pub mon_log_burst: &'static str,
+    pub mon_badge_protected: &'static str,
+    pub mon_btn_quit: &'static str,
+    pub mon_btn_force_quit: &'static str,
+    pub mon_btn_reveal_log: &'static str,
+    pub mon_btn_open_cleanup: &'static str,
+    pub mon_btn_open_apps: &'static str,
+    pub mon_btn_open_agents: &'static str,
+    pub mon_solution_lbl: &'static str,
+    pub mon_empty_procs_t: &'static str,
+    pub mon_empty_procs_s: &'static str,
+    pub mon_empty_logs_t: &'static str,
+    pub mon_empty_logs_s: &'static str,
+    pub mon_empty_loading_t: &'static str,
+    pub mon_empty_loading_s: &'static str,
 
     // Applications view
     pub apps_tab_installed: &'static str,
@@ -2223,7 +2643,7 @@ const EN: Strings = Strings {
 
     desc_smart_care: "Unified health scan across system junk, optimization, apps, clutter, and safety",
     desc_cleanup: "Scan regenerable caches, logs, developer artifacts, and browser caches",
-    desc_performance: "Inspect login LaunchAgents and run safe, modern macOS maintenance tasks",
+    desc_performance: "Monitor abnormal processes & error logs, LaunchAgents, and safe maintenance",
     desc_applications: "Inspect complete app footprints, uninstall cleanly, and remove orphaned leftovers",
     desc_my_clutter: "Find large & old files and 4-stage BLAKE3 duplicates with APFS clone protection",
     desc_space_lens: "Explore APFS storage visually with interactive bubbles and directory drill-down",
@@ -2279,6 +2699,8 @@ const EN: Strings = Strings {
     badge_restore: "RESTORE (RENAME_EXCL)",
     badge_maintenance: "SYSTEM MAINTENANCE",
     badge_launch_agent: "LAUNCH AGENT",
+    badge_quit_proc: "QUIT PROCESS",
+    badge_force_quit: "FORCE QUIT",
 
     confirm_items: "Items",
     confirm_size_apfs: "Size (APFS)",
@@ -2386,6 +2808,47 @@ const EN: Strings = Strings {
     perf_task_ql_desc: "Rebuild Finder QuickLook thumbnail and preview caches.",
     perf_why_title: "Why no RAM purge or periodic scripts?",
     perf_why_body: "macOS manages unified memory automatically, and Apple removed legacy `periodic` scripts in macOS Sequoia. This tool only exposes real, effective commands.",
+    mon_tab_activity: "Activity & Logs",
+    mon_tab_agents: "LaunchAgents & Maint.",
+    mon_live_on: "Live 15s",
+    mon_live_off: "Paused",
+    mon_procs_title: "Abnormal Processes",
+    mon_logs_title: "Error Logs & Crashes",
+    mon_flt_all: "All",
+    mon_flt_crit: "Critical",
+    mon_flt_res: "CPU / RAM",
+    mon_flt_hang: "Hangs / Errors",
+    mon_flt_crash: "Crashes",
+    mon_flt_burst: "Log Bursts",
+    mon_sev_crit: "CRITICAL",
+    mon_sev_warn: "WARNING",
+    mon_sev_info: "INFO",
+    mon_anom_cpu: "HIGH CPU",
+    mon_anom_mem: "HIGH RAM",
+    mon_anom_zombie: "ZOMBIE",
+    mon_anom_hang: "HUNG I/O",
+    mon_anom_err_storm: "ERRORS",
+    mon_log_crash: "CRASH",
+    mon_log_hang: "HANG",
+    mon_log_cpu: "CPU LIMIT",
+    mon_log_disk: "DISK I/O",
+    mon_log_wakeups: "WAKEUPS",
+    mon_log_jetsam: "JETSAM",
+    mon_log_burst: "LOG BURST",
+    mon_badge_protected: "PROTECTED",
+    mon_btn_quit: "Quit",
+    mon_btn_force_quit: "Force",
+    mon_btn_reveal_log: "Reveal Log",
+    mon_btn_open_cleanup: "Cleanup",
+    mon_btn_open_apps: "Apps",
+    mon_btn_open_agents: "Agents",
+    mon_solution_lbl: "Solution:",
+    mon_empty_procs_t: "All running processes look healthy",
+    mon_empty_procs_s: "No runaway CPU, excessive RAM, zombie, or hung processes found.",
+    mon_empty_logs_t: "No recent crashes or error bursts",
+    mon_empty_logs_s: "DiagnosticReports and Unified Log look quiet in the selected window.",
+    mon_empty_loading_t: "Scanning processes & logs...",
+    mon_empty_loading_s: "Checking CPU/RAM anomalies, DiagnosticReports, and Unified Log.",
 
     apps_tab_installed: "Installed Apps",
     apps_tab_orphans: "Orphans",
@@ -2540,7 +3003,7 @@ const ZH_CN: Strings = Strings {
 
     desc_smart_care: "一站式只读健康扫描，涵盖垃圾、启动项、应用、杂项与系统安全",
     desc_cleanup: "扫描可重新生成的系统缓存、日志、开发缓存与浏览器缓存",
-    desc_performance: "管理登录与后台 LaunchAgents，并执行现代 macOS 维护任务",
+    desc_performance: "监控异常进程与错误日志、管理 LaunchAgents 并执行安全维护",
     desc_applications: "查看应用完整占用明细、彻底卸载应用并清理残留文件",
     desc_my_clutter: "查找大文件/旧文件及四阶段 BLAKE3 重复文件（保护 APFS 克隆）",
     desc_space_lens: "通过交互式气泡图和目录钻取可视化探索 APFS 空间",
@@ -2596,6 +3059,8 @@ const ZH_CN: Strings = Strings {
     badge_restore: "恢复 (RENAME_EXCL)",
     badge_maintenance: "系统维护",
     badge_launch_agent: "启动代理",
+    badge_quit_proc: "退出进程",
+    badge_force_quit: "强制退出",
 
     confirm_items: "项目数",
     confirm_size_apfs: "大小 (APFS)",
@@ -2703,6 +3168,47 @@ const ZH_CN: Strings = Strings {
     perf_task_ql_desc: "重建访达快速查看缩略图与预览缓存。",
     perf_why_title: "为何不提供内存清理或 periodic 脚本？",
     perf_why_body: "macOS 会自动管理统一内存，且 Apple 已在 macOS Sequoia 中移除旧版 `periodic` 脚本。本工具仅提供真实有效的命令。",
+    mon_tab_activity: "进程与日志监控",
+    mon_tab_agents: "启动代理与维护",
+    mon_live_on: "实时 15s",
+    mon_live_off: "已暂停",
+    mon_procs_title: "异常进程",
+    mon_logs_title: "错误日志与崩溃报告",
+    mon_flt_all: "全部",
+    mon_flt_crit: "严重",
+    mon_flt_res: "CPU/内存",
+    mon_flt_hang: "卡死/报错",
+    mon_flt_crash: "崩溃/卡死",
+    mon_flt_burst: "日志刷屏",
+    mon_sev_crit: "严重",
+    mon_sev_warn: "警告",
+    mon_sev_info: "提示",
+    mon_anom_cpu: "高 CPU",
+    mon_anom_mem: "高内存",
+    mon_anom_zombie: "僵尸",
+    mon_anom_hang: "I/O 卡死",
+    mon_anom_err_storm: "报错风暴",
+    mon_log_crash: "崩溃",
+    mon_log_hang: "卡死",
+    mon_log_cpu: "CPU 超限",
+    mon_log_disk: "高频写入",
+    mon_log_wakeups: "高频唤醒",
+    mon_log_jetsam: "内存回收",
+    mon_log_burst: "日志刷屏",
+    mon_badge_protected: "受保护",
+    mon_btn_quit: "退出",
+    mon_btn_force_quit: "强退",
+    mon_btn_reveal_log: "定位报告",
+    mon_btn_open_cleanup: "去清理",
+    mon_btn_open_apps: "看应用",
+    mon_btn_open_agents: "看代理",
+    mon_solution_lbl: "建议方案：",
+    mon_empty_procs_t: "所有进程运行正常",
+    mon_empty_procs_s: "未检测到高 CPU、高内存、僵尸或卡死进程。",
+    mon_empty_logs_t: "暂无近期崩溃或错误日志",
+    mon_empty_logs_s: "所选时间窗口内 DiagnosticReports 与统一日志均无异常。",
+    mon_empty_loading_t: "正在扫描进程与错误日志...",
+    mon_empty_loading_s: "正在分析 CPU/内存、诊断报告和统一错误日志。",
 
     apps_tab_installed: "已安装应用",
     apps_tab_orphans: "残留文件",
@@ -2857,7 +3363,7 @@ const JA: Strings = Strings {
 
     desc_smart_care: "不要データ・起動項目・アプリ・重複・システム健康を一括で読み取り専用スキャン",
     desc_cleanup: "再生成可能なキャッシュ、ログ、開発キャッシュ、ブラウザキャッシュを検出",
-    desc_performance: "ログイン項目の確認と安全な最新 macOS メンテナンスタスクを実行",
+    desc_performance: "異常プロセス・エラーログ監視、ログイン項目管理、安全な保守を実行",
     desc_applications: "アプリの関連ファイルを完全表示し、アンインストールや残留削除を実施",
     desc_my_clutter: "大きな/古いファイルと 4 段階 BLAKE3 重複検出（APFS クローン保護）",
     desc_space_lens: "インタラクティブなバブル図で APFS ストレージ容量を視覚化",
@@ -2913,6 +3419,8 @@ const JA: Strings = Strings {
     badge_restore: "復元 (RENAME_EXCL)",
     badge_maintenance: "メンテナンス",
     badge_launch_agent: "起動エージェント",
+    badge_quit_proc: "プロセス終了",
+    badge_force_quit: "強制終了",
 
     confirm_items: "項目数",
     confirm_size_apfs: "サイズ (APFS)",
@@ -3020,6 +3528,47 @@ const JA: Strings = Strings {
     perf_task_ql_desc: "Finder の QuickLook サムネイル・プレビューキャッシュを初期化します。",
     perf_why_title: "なぜ RAM 解放や periodic が無いのか？",
     perf_why_body: "macOS はユニファイドメモリを自動管理し、Sequoia で旧 `periodic` スクリプトは廃止されました。有効なコマンドのみを提供します。",
+    mon_tab_activity: "プロセスとログ",
+    mon_tab_agents: "起動項目と保守",
+    mon_live_on: "自動 15秒",
+    mon_live_off: "停止中",
+    mon_procs_title: "異常プロセス",
+    mon_logs_title: "エラーログ・クラッシュ",
+    mon_flt_all: "すべて",
+    mon_flt_crit: "重大",
+    mon_flt_res: "CPU/メモリ",
+    mon_flt_hang: "応答/エラー",
+    mon_flt_crash: "クラッシュ",
+    mon_flt_burst: "ログ多発",
+    mon_sev_crit: "重大",
+    mon_sev_warn: "警告",
+    mon_sev_info: "情報",
+    mon_anom_cpu: "高 CPU",
+    mon_anom_mem: "高メモリ",
+    mon_anom_zombie: "ゾンビ",
+    mon_anom_hang: "I/O 停止",
+    mon_anom_err_storm: "エラー多発",
+    mon_log_crash: "クラッシュ",
+    mon_log_hang: "ハング",
+    mon_log_cpu: "CPU 超過",
+    mon_log_disk: "書込過多",
+    mon_log_wakeups: "ウェイク過多",
+    mon_log_jetsam: "メモリ圧迫",
+    mon_log_burst: "ログ多発",
+    mon_badge_protected: "保護対象",
+    mon_btn_quit: "終了",
+    mon_btn_force_quit: "強制",
+    mon_btn_reveal_log: "ログ表示",
+    mon_btn_open_cleanup: "清掃",
+    mon_btn_open_apps: "アプリ",
+    mon_btn_open_agents: "項目",
+    mon_solution_lbl: "推奨対処:",
+    mon_empty_procs_t: "異常プロセスは検出されませんでした",
+    mon_empty_procs_s: "高負荷・ゾンビ・停止中のプロセスはありません。",
+    mon_empty_logs_t: "最近のクラッシュやエラーはありません",
+    mon_empty_logs_s: "診断レポートと統合ログは静穏です。",
+    mon_empty_loading_t: "プロセスとログを確認中...",
+    mon_empty_loading_s: "CPU/メモリ異常とエラーログを収集しています。",
 
     apps_tab_installed: "インストール済",
     apps_tab_orphans: "残留データ",
@@ -3174,7 +3723,7 @@ const KO: Strings = Strings {
 
     desc_smart_care: "정리, 최적화, 앱, 잡동사니, 시스템 안전을 한 번에 읽기 전용 스캔",
     desc_cleanup: "재생 가능한 캐시, 로그, 개발 캐시 및 브라우저 캐시 스캔",
-    desc_performance: "로그인 LaunchAgents 관리 및 최신 안전 macOS 유지관리 작업 실행",
+    desc_performance: "이상 프로세스·오류 로그 감시, LaunchAgents 관리 및 안전 유지관리",
     desc_applications: "앱 전체 구성 분석, 깔끔한 제거 및 잔여 파일 정리",
     desc_my_clutter: "대용량/오래된 파일 및 4단계 BLAKE3 중복 탐색(APFS 복제 보호)",
     desc_space_lens: "대화형 버블과 폴더 드릴다운으로 APFS 저장공간 시각화",
@@ -3230,6 +3779,8 @@ const KO: Strings = Strings {
     badge_restore: "복구 (RENAME_EXCL)",
     badge_maintenance: "시스템 유지관리",
     badge_launch_agent: "실행 에이전트",
+    badge_quit_proc: "프로세스 종료",
+    badge_force_quit: "강제 종료",
 
     confirm_items: "항목 수",
     confirm_size_apfs: "크기 (APFS)",
@@ -3337,6 +3888,47 @@ const KO: Strings = Strings {
     perf_task_ql_desc: "Finder QuickLook 썸네일 및 미리보기 캐시를 재생성합니다.",
     perf_why_title: "RAM 정리 및 periodic이 없는 이유는?",
     perf_why_body: "macOS는 통합 메모리를 자동 관리하며 Sequoia에서 구식 `periodic` 스크립트가 제거되었습니다. 실제 유효한 명령만 제공합니다.",
+    mon_tab_activity: "프로세스 및 로그",
+    mon_tab_agents: "에이전트 및 유지",
+    mon_live_on: "자동 15초",
+    mon_live_off: "일시정지",
+    mon_procs_title: "이상 프로세스",
+    mon_logs_title: "오류 로그 및 크래시",
+    mon_flt_all: "전체",
+    mon_flt_crit: "심각",
+    mon_flt_res: "CPU/메모리",
+    mon_flt_hang: "중단/오류",
+    mon_flt_crash: "크래시",
+    mon_flt_burst: "로그 폭주",
+    mon_sev_crit: "심각",
+    mon_sev_warn: "경고",
+    mon_sev_info: "정보",
+    mon_anom_cpu: "고 CPU",
+    mon_anom_mem: "고 메모리",
+    mon_anom_zombie: "좀비",
+    mon_anom_hang: "I/O 대기",
+    mon_anom_err_storm: "오류 다발",
+    mon_log_crash: "크래시",
+    mon_log_hang: "응답없음",
+    mon_log_cpu: "CPU 초과",
+    mon_log_disk: "디스크 쓰기",
+    mon_log_wakeups: "과다 웨이크",
+    mon_log_jetsam: "메모리 부족",
+    mon_log_burst: "로그 폭주",
+    mon_badge_protected: "보호됨",
+    mon_btn_quit: "종료",
+    mon_btn_force_quit: "강제",
+    mon_btn_reveal_log: "리포트",
+    mon_btn_open_cleanup: "정리",
+    mon_btn_open_apps: "앱 보기",
+    mon_btn_open_agents: "에이전트",
+    mon_solution_lbl: "권장 조치:",
+    mon_empty_procs_t: "모든 프로세스가 정상입니다",
+    mon_empty_procs_s: "과도한 CPU·메모리, 좀비 또는 중단된 프로세스가 없습니다.",
+    mon_empty_logs_t: "최근 크래시나 오류 로그가 없습니다",
+    mon_empty_logs_s: "진단 리포트와 통합 로그가 안정적입니다.",
+    mon_empty_loading_t: "프로세스 및 로그 스캔 중...",
+    mon_empty_loading_s: "CPU/메모리 이상과 오류 로그를 분석하고 있습니다.",
 
     apps_tab_installed: "설치된 앱",
     apps_tab_orphans: "잔여물",
@@ -3491,7 +4083,7 @@ const ES: Strings = Strings {
 
     desc_smart_care: "Escaneo unificado de basura, optimización, apps, duplicados y salud APFS",
     desc_cleanup: "Analiza cachés regenerables, registros, desarrollo y navegadores",
-    desc_performance: "Gestiona LaunchAgents y ejecuta tareas seguras de mantenimiento macOS",
+    desc_performance: "Supervisa procesos anómalos, logs de error, LaunchAgents y mantenimiento",
     desc_applications: "Inspecciona huellas completas, desinstala apps y limpia restos huérfanos",
     desc_my_clutter: "Encuentra archivos grandes/antiguos y duplicados BLAKE3 con protección APFS",
     desc_space_lens: "Explora el almacenamiento APFS con burbujas interactivas",
@@ -3547,6 +4139,8 @@ const ES: Strings = Strings {
     badge_restore: "RESTAURAR (RENAME_EXCL)",
     badge_maintenance: "MANTENIMIENTO",
     badge_launch_agent: "LAUNCH AGENT",
+    badge_quit_proc: "SALIR",
+    badge_force_quit: "FORZAR SALIDA",
 
     confirm_items: "Elementos",
     confirm_size_apfs: "Tamaño (APFS)",
@@ -3654,6 +4248,47 @@ const ES: Strings = Strings {
     perf_task_ql_desc: "Reconstruye las miniaturas y vistas previas de Finder.",
     perf_why_title: "¿Por qué no hay purga de RAM ni periodic?",
     perf_why_body: "macOS gestiona la memoria unificada solo, y Apple eliminó `periodic` en Sequoia. Solo incluimos comandos reales y eficaces.",
+    mon_tab_activity: "Actividad y logs",
+    mon_tab_agents: "LaunchAgents y mant.",
+    mon_live_on: "Auto 15s",
+    mon_live_off: "Pausado",
+    mon_procs_title: "Procesos anómalos",
+    mon_logs_title: "Logs de error y fallos",
+    mon_flt_all: "Todo",
+    mon_flt_crit: "Crítico",
+    mon_flt_res: "CPU/RAM",
+    mon_flt_hang: "Bloqueos",
+    mon_flt_crash: "Fallos",
+    mon_flt_burst: "Ráfagas",
+    mon_sev_crit: "CRÍTICO",
+    mon_sev_warn: "AVISO",
+    mon_sev_info: "INFO",
+    mon_anom_cpu: "CPU ALTO",
+    mon_anom_mem: "RAM ALTA",
+    mon_anom_zombie: "ZOMBI",
+    mon_anom_hang: "I/O LENTO",
+    mon_anom_err_storm: "ERRORES",
+    mon_log_crash: "FALLO",
+    mon_log_hang: "CUELGUE",
+    mon_log_cpu: "LÍM. CPU",
+    mon_log_disk: "ESCRITURA",
+    mon_log_wakeups: "WAKEUPS",
+    mon_log_jetsam: "JETSAM",
+    mon_log_burst: "RÁFAGA",
+    mon_badge_protected: "PROTEGIDO",
+    mon_btn_quit: "Salir",
+    mon_btn_force_quit: "Forzar",
+    mon_btn_reveal_log: "Ver log",
+    mon_btn_open_cleanup: "Limpieza",
+    mon_btn_open_apps: "Apps",
+    mon_btn_open_agents: "Agentes",
+    mon_solution_lbl: "Solución:",
+    mon_empty_procs_t: "Todos los procesos están sanos",
+    mon_empty_procs_s: "No hay procesos con CPU/RAM altos, zombis ni bloqueados.",
+    mon_empty_logs_t: "Sin fallos ni ráfagas recientes",
+    mon_empty_logs_s: "DiagnosticReports y Unified Log están tranquilos.",
+    mon_empty_loading_t: "Analizando procesos y logs...",
+    mon_empty_loading_s: "Revisando CPU/RAM, informes y registros de error.",
 
     apps_tab_installed: "Apps instaladas",
     apps_tab_orphans: "Huérfanos",
@@ -3811,5 +4446,93 @@ mod tests {
         assert_eq!(Locale::Ko.rule_name("safari-cache", "Safari Browser Cache"), "Safari 캐시");
         assert_eq!(Locale::Es.rule_name("homebrew-cache", "Homebrew Download Cache"), "Caché de descargas de Homebrew");
         assert_eq!(Locale::ZhCn.rule_name("unknown-custom-rule", "Custom Fallback"), "Custom Fallback");
+    }
+
+    #[test]
+    fn all_five_locales_cover_monitor_recommendations_and_summaries() {
+        use ocu_core::monitor::{AbnormalProcess, Recommendation};
+        let recs = [
+            RecommendationId::InspectOrQuitHighCpu,
+            RecommendationId::RestartOrResetHighMemory,
+            RecommendationId::InspectZombieParent,
+            RecommendationId::CheckDiskOrNetworkForHang,
+            RecommendationId::SpotlightReindexHint,
+            RecommendationId::ClearAppCachesOrReset,
+            RecommendationId::CheckCrashLogsAndUpdateApp,
+            RecommendationId::ReduceOpenTabsOrHelpers,
+            RecommendationId::CheckMemoryPressureCloseHeavyApps,
+            RecommendationId::DisableFaultyLaunchAgent,
+            RecommendationId::InspectSystemDaemonErrorBurst,
+            RecommendationId::ThinSnapshotsOrFreeDiskSpace,
+        ];
+        let anomalies = [
+            ProcessAnomalyKind::HighCpu,
+            ProcessAnomalyKind::HighMemory,
+            ProcessAnomalyKind::Zombie,
+            ProcessAnomalyKind::UninterruptibleHang,
+            ProcessAnomalyKind::ErrorStorm,
+        ];
+        let log_kinds = [
+            LogEventKind::Crash,
+            LogEventKind::HangOrSpin,
+            LogEventKind::CpuResource,
+            LogEventKind::DiskWrites,
+            LogEventKind::Wakeups,
+            LogEventKind::MemoryJetsam,
+            LogEventKind::UnifiedError,
+        ];
+
+        for loc in Locale::ALL {
+            for id in recs {
+                assert!(!loc.recommendation_title(id).is_empty());
+                assert!(!loc.recommendation_steps(id).is_empty());
+            }
+            for kind in log_kinds {
+                assert!(!loc.log_kind_label(kind).is_empty());
+            }
+            for anomaly in anomalies {
+                assert!(!loc.anomaly_label(anomaly).is_empty());
+                let sample = AbnormalProcess {
+                    pid: 1234,
+                    ppid: 1,
+                    uid: 501,
+                    name: "Demo".to_string(),
+                    app_name: None,
+                    executable_path: None,
+                    state: if anomaly == ProcessAnomalyKind::Zombie {
+                        "Z".to_string()
+                    } else {
+                        "R".to_string()
+                    },
+                    cpu_percent: 120.0,
+                    rss_bytes: 512 * 1024 * 1024,
+                    memory_percent: 3.1,
+                    elapsed: "00:45".to_string(),
+                    is_system_protected: false,
+                    anomaly,
+                    severity: AlertSeverity::Warning,
+                    recent_error_count: 15,
+                    recent_crash_count: 1,
+                    summary: String::new(),
+                    recommendation: Recommendation {
+                        id: RecommendationId::InspectOrQuitHighCpu,
+                        title: String::new(),
+                        steps: String::new(),
+                        command_hint: None,
+                    },
+                };
+                assert!(!loc.fmt_mon_process_summary(&sample).is_empty());
+            }
+            assert!(!loc.fmt_confirm_terminate_title(false, "Demo").is_empty());
+            assert!(!loc.fmt_confirm_terminate_title(true, "Demo").is_empty());
+            assert!(
+                !loc.fmt_confirm_terminate_summary(false, "Demo", 1234, "detail")
+                    .is_empty()
+            );
+            assert!(
+                !loc.fmt_confirm_terminate_summary(true, "Demo", 1234, "detail")
+                    .is_empty()
+            );
+        }
     }
 }

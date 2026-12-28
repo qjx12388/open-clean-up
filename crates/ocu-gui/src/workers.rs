@@ -28,6 +28,7 @@ use ocu_core::maintenance::{
     DoctorReport, LaunchAgentItem, MaintenanceAction, MaintenanceResult, list_launch_agents,
     run_doctor, run_maintenance, toggle_user_launch_agent,
 };
+use ocu_core::monitor::{MonitorConfig, MonitorReport, run_monitor, terminate_user_process};
 use ocu_core::rules::{
     RuleFilter, ScanCandidate, ScanReport, authorize_candidate, prepare_roots_for_candidates,
     scan_rules,
@@ -79,6 +80,13 @@ pub enum WorkerMessage {
     LaunchAgentToggled {
         label: String,
         enable: bool,
+        result: Result<String, String>,
+    },
+    MonitorLoaded(Result<MonitorReport, String>),
+    ProcessTerminated {
+        pid: i32,
+        name: String,
+        force: bool,
         result: Result<String, String>,
     },
 }
@@ -861,6 +869,40 @@ pub fn spawn_toggle_launch_agent(
         let _ = tx.send(WorkerMessage::LaunchAgentToggled {
             label,
             enable,
+            result,
+        });
+    });
+}
+
+/// Spawn a non-blocking read-only worker to monitor abnormal processes, DiagnosticReports,
+/// and Unified Log error/fault bursts.
+pub fn spawn_monitor_scan(
+    home: PathBuf,
+    config: MonitorConfig,
+    launch_agent_labels: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+) {
+    thread::spawn(move || {
+        let result = run_monitor(&home, &config, &launch_agent_labels, &cancel)
+            .map_err(|e| e.to_string());
+        let _ = tx.send(WorkerMessage::MonitorLoaded(result));
+    });
+}
+
+/// Spawn a guarded worker to terminate a non-protected user process (`SIGTERM` or `SIGKILL`).
+pub fn spawn_terminate_process(
+    pid: i32,
+    name: String,
+    force: bool,
+    tx: Sender<WorkerMessage>,
+) {
+    thread::spawn(move || {
+        let result = terminate_user_process(pid, &name, force).map_err(|e| e.to_string());
+        let _ = tx.send(WorkerMessage::ProcessTerminated {
+            pid,
+            name,
+            force,
             result,
         });
     });
