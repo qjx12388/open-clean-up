@@ -17,7 +17,13 @@ fn bin() -> &'static str {
 
 fn setup_sandbox() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let base = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let raw_base = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let base_s = raw_base.to_string_lossy();
+    let base = if let Some(rest) = base_s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        raw_base
+    };
     let home = base.join("home");
     let xdg = base.join("xdg");
     let audit = base.join("audit");
@@ -163,6 +169,7 @@ fn test_doctor_json_is_valid_and_clean() {
     let (_tmp, home, xdg, _audit) = setup_sandbox();
     let out = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["doctor", "--json"])
         .output()
@@ -183,6 +190,7 @@ fn test_malformed_config_fails_loudly() {
 
     let out = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["doctor", "--json"])
         .output()
@@ -193,6 +201,7 @@ fn test_malformed_config_fails_loudly() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn test_clean_dry_run_default_and_non_tty_apply_refused() {
     let (_tmp, home, xdg, audit) = setup_sandbox();
     let cache_dir = home.join("Library/Caches/com.example.TestCache");
@@ -203,6 +212,7 @@ fn test_clean_dry_run_default_and_non_tty_apply_refused() {
     // 1. Default `clean` is DRY-RUN and leaves files completely untouched.
     let dry = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["clean", "--rule", "user-app-caches", "--json"])
         .output()
@@ -221,6 +231,7 @@ fn test_clean_dry_run_default_and_non_tty_apply_refused() {
     // 2. Non-TTY `--apply` without `--yes` MUST be refused with non-zero exit code.
     let refused = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .stdin(Stdio::null())
         .args(["clean", "--rule", "user-app-caches", "--apply"])
@@ -232,6 +243,7 @@ fn test_clean_dry_run_default_and_non_tty_apply_refused() {
     // 3. Explicit `--apply --permanent --yes` deletes isolated sandbox item and logs audit JSONL.
     let applied = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args([
             "clean",
@@ -259,6 +271,7 @@ fn test_clean_dry_run_default_and_non_tty_apply_refused() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn test_permanent_only_rule_skipped_in_trash_mode() {
     let (_tmp, home, xdg, _audit) = setup_sandbox();
     let trash_dir = home.join(".Trash");
@@ -268,6 +281,7 @@ fn test_permanent_only_rule_skipped_in_trash_mode() {
 
     let out = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["clean", "--rule", "user-trash", "--tier", "risky", "--json"])
         .output()
@@ -284,6 +298,7 @@ fn test_permanent_only_rule_skipped_in_trash_mode() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn test_restore_end_to_end_isolated_tempdir() {
     let (_tmp, home, xdg, audit_dir) = setup_sandbox();
     let trash_dir = home.join(".Trash");
@@ -337,6 +352,7 @@ fn test_restore_end_to_end_isolated_tempdir() {
     // 1. List
     let list = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["restore", "--list", "--json"])
         .output()
@@ -348,6 +364,7 @@ fn test_restore_end_to_end_isolated_tempdir() {
     // 2. Dry-run
     let dry = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["restore", &tx_id, "--dry-run", "--json"])
         .output()
@@ -361,6 +378,7 @@ fn test_restore_end_to_end_isolated_tempdir() {
     // 3. Live restore (RENAME_EXCL restores ok.bin and refuses to overwrite clash.bin)
     let live = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["restore", &tx_id, "--json"])
         .output()
@@ -386,6 +404,7 @@ fn test_analyze_large_dupes_snapshots_and_maintenance_json() {
     // analyze --json
     let an = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["analyze", work.to_str().unwrap(), "--json"])
         .output()
@@ -397,6 +416,7 @@ fn test_analyze_large_dupes_snapshots_and_maintenance_json() {
     // large --min-size 4K --older-than 0d --json
     let lg = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args([
             "large",
@@ -416,6 +436,7 @@ fn test_analyze_large_dupes_snapshots_and_maintenance_json() {
     // dupes --min-size 4K --json
     let dp = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["dupes", work.to_str().unwrap(), "--min-size", "4K", "--json"])
         .output()
@@ -427,6 +448,7 @@ fn test_analyze_large_dupes_snapshots_and_maintenance_json() {
     // snapshots list & thin dry-run
     let sl = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["snapshots", "list", "--json"])
         .output()
@@ -437,6 +459,7 @@ fn test_analyze_large_dupes_snapshots_and_maintenance_json() {
 
     let st = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["snapshots", "thin", "--bytes", "5G", "--urgency", "3", "--json"])
         .output()
@@ -444,11 +467,13 @@ fn test_analyze_large_dupes_snapshots_and_maintenance_json() {
     assert!(st.status.success());
     let st_v: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(st_v["applied"], false);
+    #[cfg(target_os = "macos")]
     assert!(st_v["command"].as_str().unwrap().contains("tmutil thinlocalsnapshots"));
 
     // maintenance dry-run
     let mt = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["maintenance", "flush-dns", "--json"])
         .output()
@@ -456,7 +481,17 @@ fn test_analyze_large_dupes_snapshots_and_maintenance_json() {
     assert!(mt.status.success());
     let mt_v: serde_json::Value = serde_json::from_slice(&mt.stdout).unwrap();
     assert_eq!(mt_v["applied"], false);
-    assert!(mt_v["command"].as_str().unwrap().contains("dscacheutil"));
+    let expected_dns = if cfg!(target_os = "macos") {
+        "dscacheutil"
+    } else if cfg!(target_os = "linux") {
+        "resolvectl"
+    } else {
+        "ipconfig"
+    };
+    assert!(
+        mt_v["command"].as_str().unwrap().contains(expected_dns),
+        "unexpected dns command: {mt_v}"
+    );
 }
 
 #[test]
@@ -518,6 +553,7 @@ fn test_tui_duplicate_last_copy_guard() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn test_real_e2e_trash_and_restore_via_binary() {
     use ocu_core::executor::{ExecutableTarget, ExecutionMode, execute_targets};
     use ocu_safety::{
@@ -623,6 +659,7 @@ fn test_monitor_json_schema() {
     let (_tmp, home, xdg, _audit) = setup_sandbox();
     let out = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["monitor", "--no-unified-log", "--json"])
         .output()
@@ -645,6 +682,7 @@ fn test_monitor_rejects_invalid_thresholds() {
     let (_tmp, home, xdg, _audit) = setup_sandbox();
     let cpu_out = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["monitor", "--cpu-threshold", "0", "--no-unified-log"])
         .output()
@@ -657,6 +695,7 @@ fn test_monitor_rejects_invalid_thresholds() {
 
     let mem_out = ProcCommand::new(bin())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .args(["monitor", "--mem-threshold-mb", "0", "--no-unified-log"])
         .output()

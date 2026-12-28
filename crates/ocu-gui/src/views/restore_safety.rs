@@ -303,18 +303,29 @@ fn render_doctor_card(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> gpui::D
         );
 
     if let Some(doc) = &state.doctor_report {
-        let fda_badge = if doc.fda_granted {
-            theme::pill_badge(t.sc_fda_granted, c(TIER_SAFE), ca(TIER_SAFE_SOFT))
-        } else {
-            theme::pill_badge(t.sc_fda_limited, c(TIER_MOD), ca(TIER_MOD_SOFT))
-        };
-        let sip_badge = match doc.sip_enabled {
-            Some(true) => theme::pill_badge(t.sip_on, c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
-            Some(false) => theme::pill_badge(t.sip_off, c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
-            None => theme::pill_badge(t.sip_unknown, c(TEXT_MUTED), ca(0x64748b2b)),
-        };
-
-        card = card.child(div().flex().items_center().gap_2().child(sip_badge).child(fda_badge));
+        #[cfg(target_os = "macos")]
+        {
+            let fda_badge = if doc.fda_granted {
+                theme::pill_badge(t.sc_fda_granted, c(TIER_SAFE), ca(TIER_SAFE_SOFT))
+            } else {
+                theme::pill_badge(t.sc_fda_limited, c(TIER_MOD), ca(TIER_MOD_SOFT))
+            };
+            let sip_badge = match doc.sip_enabled {
+                Some(true) => theme::pill_badge(t.sip_on, c(TIER_SAFE), ca(TIER_SAFE_SOFT)),
+                Some(false) => theme::pill_badge(t.sip_off, c(TIER_RISKY), ca(TIER_RISKY_SOFT)),
+                None => theme::pill_badge(t.sip_unknown, c(TEXT_MUTED), ca(0x64748b2b)),
+            };
+            card = card.child(div().flex().items_center().gap_2().child(sip_badge).child(fda_badge));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let os_badge = theme::pill_badge(
+                format!("{} • {}", doc.platform, doc.arch),
+                c(TIER_SAFE),
+                ca(TIER_SAFE_SOFT),
+            );
+            card = card.child(div().flex().items_center().gap_2().child(os_badge));
+        }
 
         // Segmented APFS Disk Capacity bar (`Used / Purgeable / Strict Free / Total`)
         if let Some((used, strict_free, total, _)) = disk_stats {

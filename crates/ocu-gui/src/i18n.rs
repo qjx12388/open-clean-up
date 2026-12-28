@@ -106,9 +106,19 @@ impl Locale {
         }
     }
 
-    /// Detect the user's preferred locale from environment variables or macOS `AppleLanguages`.
+    /// Detect the user's preferred locale from `OCU_LANG`, OS locale hint, or standard env vars.
     pub fn detect_system() -> Self {
-        for var in ["OCU_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var("OCU_LANG")
+            && let Some(loc) = Self::from_code(&val)
+        {
+            return loc;
+        }
+        if let Some(hint) = ocu_sys::fs_ops::user_locale_hint()
+            && let Some(loc) = Self::from_code(&hint)
+        {
+            return loc;
+        }
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(var)
                 && let Some(loc) = Self::from_code(&val)
             {
@@ -441,6 +451,33 @@ impl Locale {
             (Self::ZhCn, "firefox-cache") => "Firefox 缓存",
             (Self::ZhCn, "user-trash") => "用户废纸篓 (~/.Trash)",
             (Self::ZhCn, "volume-trashes") => "外接宗卷废纸篓",
+            (Self::ZhCn, "xdg-user-caches") => "用户应用缓存 ($XDG_CACHE_HOME)",
+            (Self::ZhCn, "linux-thumbnails") => "缩略图缓存",
+            (Self::ZhCn, "linux-tmp-stale") => "/tmp 过期临时文件",
+            (Self::ZhCn, "linux-var-tmp-stale") => "/var/tmp 过期临时文件",
+            (Self::ZhCn, "linux-trash") => "FreeDesktop 回收站",
+            (Self::ZhCn, "chrome-cache-linux" | "chrome-cache-win") => "Google Chrome 缓存",
+            (Self::ZhCn, "chromium-cache-linux") => "Chromium 缓存",
+            (Self::ZhCn, "brave-cache-linux" | "brave-cache-win") => "Brave 浏览器缓存",
+            (Self::ZhCn, "edge-cache-linux" | "edge-cache-win") => "Microsoft Edge 缓存",
+            (Self::ZhCn, "firefox-cache-linux" | "firefox-cache-win") => "Firefox 缓存",
+            (Self::ZhCn, "pnpm-cache") => "pnpm 缓存",
+            (Self::ZhCn, "gradle-cache") => "Gradle 缓存",
+            (Self::ZhCn, "ccache-linux") => "ccache / sccache 编译缓存",
+            (Self::ZhCn, "manual-apt-cache") => "APT 包缓存（手动）",
+            (Self::ZhCn, "manual-docker-linux" | "manual-docker-win") => "Docker 数据（手动）",
+            (Self::ZhCn, "manual-journald") => "systemd 日志（手动）",
+            (Self::ZhCn, "win-user-temp") => "用户临时文件 (%LOCALAPPDATA%\\Temp)",
+            (Self::ZhCn, "win-system-temp") => "系统临时文件 (%SystemRoot%\\Temp)",
+            (Self::ZhCn, "win-crash-dumps") => "Windows 崩溃转储",
+            (Self::ZhCn, "win-d3d-cache") => "Direct3D 着色器缓存",
+            (Self::ZhCn, "npm-cache-win") => "npm 缓存",
+            (Self::ZhCn, "pip-cache-win") => "pip 下载缓存",
+            (Self::ZhCn, "uv-cache-win") => "uv 包缓存",
+            (Self::ZhCn, "nuget-cache-win") => "NuGet HTTP 缓存",
+            (Self::ZhCn, "jetbrains-caches-win") => "JetBrains IDE 缓存",
+            (Self::ZhCn, "manual-win-update") => "Windows 更新下载缓存（手动）",
+            (Self::ZhCn, "manual-win-wer") => "Windows 错误报告归档（手动）",
 
             // ja
             (Self::Ja, "user-app-caches") => "ユーザーアプリキャッシュ",
@@ -488,6 +525,33 @@ impl Locale {
             (Self::Ja, "firefox-cache") => "Firefox キャッシュ",
             (Self::Ja, "user-trash") => "ゴミ箱 (~/.Trash)",
             (Self::Ja, "volume-trashes") => "外付けボリュームのゴミ箱",
+            (Self::Ja, "xdg-user-caches") => "ユーザーキャッシュ ($XDG_CACHE_HOME)",
+            (Self::Ja, "linux-thumbnails") => "サムネイルキャッシュ",
+            (Self::Ja, "linux-tmp-stale") => "/tmp の古い一時ファイル",
+            (Self::Ja, "linux-var-tmp-stale") => "/var/tmp の古い一時ファイル",
+            (Self::Ja, "linux-trash") => "FreeDesktop ゴミ箱",
+            (Self::Ja, "chrome-cache-linux" | "chrome-cache-win") => "Google Chrome キャッシュ",
+            (Self::Ja, "chromium-cache-linux") => "Chromium キャッシュ",
+            (Self::Ja, "brave-cache-linux" | "brave-cache-win") => "Brave キャッシュ",
+            (Self::Ja, "edge-cache-linux" | "edge-cache-win") => "Microsoft Edge キャッシュ",
+            (Self::Ja, "firefox-cache-linux" | "firefox-cache-win") => "Firefox キャッシュ",
+            (Self::Ja, "pnpm-cache") => "pnpm キャッシュ",
+            (Self::Ja, "gradle-cache") => "Gradle キャッシュ",
+            (Self::Ja, "ccache-linux") => "ccache / sccache キャッシュ",
+            (Self::Ja, "manual-apt-cache") => "APT パッケージキャッシュ（手動）",
+            (Self::Ja, "manual-docker-linux" | "manual-docker-win") => "Docker データ（手動）",
+            (Self::Ja, "manual-journald") => "systemd ジャーナル（手動）",
+            (Self::Ja, "win-user-temp") => "ユーザー一時ファイル (%LOCALAPPDATA%\\Temp)",
+            (Self::Ja, "win-system-temp") => "システム一時ファイル (%SystemRoot%\\Temp)",
+            (Self::Ja, "win-crash-dumps") => "Windows クラッシュダンプ",
+            (Self::Ja, "win-d3d-cache") => "Direct3D シェーダーキャッシュ",
+            (Self::Ja, "npm-cache-win") => "npm キャッシュ",
+            (Self::Ja, "pip-cache-win") => "pip ダウンロードキャッシュ",
+            (Self::Ja, "uv-cache-win") => "uv パッケージキャッシュ",
+            (Self::Ja, "nuget-cache-win") => "NuGet HTTP キャッシュ",
+            (Self::Ja, "jetbrains-caches-win") => "JetBrains IDE キャッシュ",
+            (Self::Ja, "manual-win-update") => "Windows Update キャッシュ（手動）",
+            (Self::Ja, "manual-win-wer") => "WER アーカイブ（手動）",
 
             // ko
             (Self::Ko, "user-app-caches") => "사용자 앱 캐시",
@@ -535,6 +599,33 @@ impl Locale {
             (Self::Ko, "firefox-cache") => "Firefox 캐시",
             (Self::Ko, "user-trash") => "사용자 휴지통 (~/.Trash)",
             (Self::Ko, "volume-trashes") => "외장 볼륨 휴지통",
+            (Self::Ko, "xdg-user-caches") => "사용자 앱 캐시 ($XDG_CACHE_HOME)",
+            (Self::Ko, "linux-thumbnails") => "썸네일 캐시",
+            (Self::Ko, "linux-tmp-stale") => "/tmp 오래된 임시 파일",
+            (Self::Ko, "linux-var-tmp-stale") => "/var/tmp 오래된 임시 파일",
+            (Self::Ko, "linux-trash") => "FreeDesktop 휴지통",
+            (Self::Ko, "chrome-cache-linux" | "chrome-cache-win") => "Google Chrome 캐시",
+            (Self::Ko, "chromium-cache-linux") => "Chromium 캐시",
+            (Self::Ko, "brave-cache-linux" | "brave-cache-win") => "Brave 캐시",
+            (Self::Ko, "edge-cache-linux" | "edge-cache-win") => "Microsoft Edge 캐시",
+            (Self::Ko, "firefox-cache-linux" | "firefox-cache-win") => "Firefox 캐시",
+            (Self::Ko, "pnpm-cache") => "pnpm 캐시",
+            (Self::Ko, "gradle-cache") => "Gradle 캐시",
+            (Self::Ko, "ccache-linux") => "ccache / sccache 컴파일 캐시",
+            (Self::Ko, "manual-apt-cache") => "APT 패키지 캐시 (수동)",
+            (Self::Ko, "manual-docker-linux" | "manual-docker-win") => "Docker 데이터 (수동)",
+            (Self::Ko, "manual-journald") => "systemd 저널 로그 (수동)",
+            (Self::Ko, "win-user-temp") => "사용자 임시 파일 (%LOCALAPPDATA%\\Temp)",
+            (Self::Ko, "win-system-temp") => "시스템 임시 파일 (%SystemRoot%\\Temp)",
+            (Self::Ko, "win-crash-dumps") => "Windows 크래시 덤프",
+            (Self::Ko, "win-d3d-cache") => "Direct3D 셰이더 캐시",
+            (Self::Ko, "npm-cache-win") => "npm 캐시",
+            (Self::Ko, "pip-cache-win") => "pip 다운로드 캐시",
+            (Self::Ko, "uv-cache-win") => "uv 패키지 캐시",
+            (Self::Ko, "nuget-cache-win") => "NuGet HTTP 캐시",
+            (Self::Ko, "jetbrains-caches-win") => "JetBrains IDE 캐시",
+            (Self::Ko, "manual-win-update") => "Windows 업데이트 캐시 (수동)",
+            (Self::Ko, "manual-win-wer") => "Windows 오류 보고서 (수동)",
 
             // es
             (Self::Es, "user-app-caches") => "Cachés de apps de usuario",
@@ -582,6 +673,33 @@ impl Locale {
             (Self::Es, "firefox-cache") => "Caché de Firefox",
             (Self::Es, "user-trash") => "Papelera de usuario (~/.Trash)",
             (Self::Es, "volume-trashes") => "Papeleras de volúmenes externos",
+            (Self::Es, "xdg-user-caches") => "Cachés de usuario ($XDG_CACHE_HOME)",
+            (Self::Es, "linux-thumbnails") => "Caché de miniaturas",
+            (Self::Es, "linux-tmp-stale") => "Temporales antiguos (/tmp)",
+            (Self::Es, "linux-var-tmp-stale") => "Temporales antiguos (/var/tmp)",
+            (Self::Es, "linux-trash") => "Papelera FreeDesktop",
+            (Self::Es, "chrome-cache-linux" | "chrome-cache-win") => "Caché de Google Chrome",
+            (Self::Es, "chromium-cache-linux") => "Caché de Chromium",
+            (Self::Es, "brave-cache-linux" | "brave-cache-win") => "Caché de Brave",
+            (Self::Es, "edge-cache-linux" | "edge-cache-win") => "Caché de Microsoft Edge",
+            (Self::Es, "firefox-cache-linux" | "firefox-cache-win") => "Caché de Firefox",
+            (Self::Es, "pnpm-cache") => "Caché de pnpm",
+            (Self::Es, "gradle-cache") => "Caché de Gradle",
+            (Self::Es, "ccache-linux") => "Caché de compilación ccache/sccache",
+            (Self::Es, "manual-apt-cache") => "Caché APT (manual)",
+            (Self::Es, "manual-docker-linux" | "manual-docker-win") => "Datos de Docker (manual)",
+            (Self::Es, "manual-journald") => "Registros systemd journal (manual)",
+            (Self::Es, "win-user-temp") => "Temporales de usuario (%LOCALAPPDATA%\\Temp)",
+            (Self::Es, "win-system-temp") => "Temporales del sistema (%SystemRoot%\\Temp)",
+            (Self::Es, "win-crash-dumps") => "Volcados de fallos de Windows",
+            (Self::Es, "win-d3d-cache") => "Caché de sombreadores Direct3D",
+            (Self::Es, "npm-cache-win") => "Caché de npm",
+            (Self::Es, "pip-cache-win") => "Caché de pip",
+            (Self::Es, "uv-cache-win") => "Caché de uv",
+            (Self::Es, "nuget-cache-win") => "Caché HTTP de NuGet",
+            (Self::Es, "jetbrains-caches-win") => "Cachés de JetBrains IDE",
+            (Self::Es, "manual-win-update") => "Caché de Windows Update (manual)",
+            (Self::Es, "manual-win-wer") => "Archivo WER de Windows (manual)",
 
             _ => fallback,
         }

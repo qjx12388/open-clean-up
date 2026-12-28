@@ -32,13 +32,14 @@ use std::sync::{Arc, RwLock};
 
 fn sandbox() -> (tempfile::TempDir, PathBuf, AppConfig, Arc<RwLock<SafetyGate>>) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let home = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let raw_home = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let roots = PolicyRoots::for_sandbox(&raw_home, vec![]).expect("sandbox roots");
+    let home = roots.home().to_path_buf();
     let audit_dir = home.join("audit");
     let cfg = AppConfig {
         audit_dir: Some(audit_dir),
         ..AppConfig::default()
     };
-    let roots = PolicyRoots::for_sandbox(&home, vec![]).expect("sandbox roots");
     let gate =
         SafetyGate::with_processes(roots, RunningProcessSnapshot::empty()).expect("sandbox gate");
     (tmp, home, cfg, Arc::new(RwLock::new(gate)))
@@ -347,6 +348,7 @@ fn test_all_seven_modules_state_filters_and_confirmation_safety() {
 
     // Complete final Smart Care task via DoctorDone and verify disk_usage_stats()
     let doc = DoctorReport {
+        platform: std::env::consts::OS.to_string(),
         macos_version: "27.3.1".to_string(),
         arch: "aarch64".to_string(),
         sip_enabled: Some(true),

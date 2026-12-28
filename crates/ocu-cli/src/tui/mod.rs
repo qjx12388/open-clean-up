@@ -37,7 +37,6 @@ use state::{
 };
 use std::io::{self, Stdout};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -790,8 +789,8 @@ fn handle_analyzer_key_io(
                 let kids = tree.children_sorted(state.analyzer_node_id);
                 if let Some(child) = kids.get(state.analyzer_cursor) {
                     let path = tree.full_path(child.id);
-                    let _ = Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
-                    state.status_msg = format!("Revealed {} in Finder.", path.display());
+                    let _ = ocu_sys::fs_ops::reveal_in_file_manager(&path);
+                    state.status_msg = format!("Revealed {}.", path.display());
                 }
             }
         }

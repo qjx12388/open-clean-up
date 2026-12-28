@@ -1188,7 +1188,12 @@ pub fn cmd_restore(
 pub fn cmd_snapshots(args: &SnapshotsArgs, json: bool) -> Result<i32, String> {
     match args.action.as_ref().unwrap_or(&SnapshotSubcommand::List) {
         SnapshotSubcommand::List => {
+            #[cfg(target_os = "macos")]
             let mount = Path::new("/System/Volumes/Data");
+            #[cfg(target_os = "linux")]
+            let mount = Path::new("/");
+            #[cfg(windows)]
+            let mount = Path::new(r"C:\");
             let snaps = list_apfs_local_snapshots(mount)
                 .map_err(|e| format!("failed to list APFS local snapshots: {e}"))?;
             if json {
@@ -1303,7 +1308,7 @@ pub fn cmd_doctor(gate: &SafetyGate, config: &AppConfig, json: bool) -> Result<i
     }
 
     println!("open-clean-up Doctor (strictly read-only)");
-    println!("  macOS:       {}", report.macos_version);
+    println!("  OS:          {} ({})", report.platform, report.macos_version);
     println!("  Arch:        {}", report.arch);
     println!(
         "  SIP:         {}",

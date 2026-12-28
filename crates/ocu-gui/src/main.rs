@@ -40,14 +40,22 @@ fn open_main_window(
     cx.set_menus(build_menus(locale, ExecutionMode::Trash));
 
     let bounds = Bounds::centered(None, size(px(1140.), px(740.)), cx);
+    #[cfg(target_os = "macos")]
+    let titlebar = Some(TitlebarOptions {
+        title: Some("Open Clean Up".into()),
+        appears_transparent: true,
+        traffic_light_position: Some(point(px(14.), px(14.))),
+    });
+    #[cfg(not(target_os = "macos"))]
+    let titlebar = Some(TitlebarOptions {
+        title: Some("Open Clean Up".into()),
+        appears_transparent: false,
+        traffic_light_position: None,
+    });
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(880.), px(560.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Open Clean Up".into()),
-            appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(14.))),
-        }),
+        titlebar,
         ..Default::default()
     };
 

@@ -8,7 +8,6 @@ use ocu_core::apps::enrich_running_processes;
 use ocu_core::config::{AppConfig, config_path};
 use ocu_safety::{PolicyRoots, RunningProcessSnapshot, SafetyGate};
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing::Level;
 
@@ -68,12 +67,12 @@ fn main() -> ExitCode {
     };
 
     // 4. Build PolicyRoots + enriched RunningProcessSnapshot + SafetyGate.
-    let home_env = std::env::var_os("HOME").map(PathBuf::from);
+    let home_env = ocu_sys::fs_ops::user_home_dir();
     let extra_protected = config.effective_extra_protected(&[], home_env.as_deref());
     let roots = match PolicyRoots::from_live_host(extra_protected) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("ERROR: failed to initialize macOS policy roots: {err}");
+            eprintln!("ERROR: failed to initialize policy roots: {err}");
             return ExitCode::FAILURE;
         }
     };

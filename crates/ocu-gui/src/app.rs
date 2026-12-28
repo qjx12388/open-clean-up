@@ -934,7 +934,11 @@ impl CleanUpApp {
                                 } else {
                                     c(TEXT_MUTED).opacity(0.7)
                                 })
-                                .child(format!("⌘{}", i + 1)),
+                                .child(if cfg!(target_os = "macos") {
+                                    format!("⌘{}", i + 1)
+                                } else {
+                                    format!("^{}", i + 1)
+                                }),
                         ),
                 );
 
@@ -1084,7 +1088,11 @@ impl CleanUpApp {
             .child(
                 // Reserve clean vertical headroom for transparent macOS traffic lights
                 div()
-                    .pt(px(38.))
+                    .pt(if cfg!(target_os = "macos") {
+                        px(38.)
+                    } else {
+                        px(14.)
+                    })
                     .px_3p5()
                     .pb_3p5()
                     .flex()
@@ -1911,30 +1919,35 @@ pub fn build_menus(locale: Locale, delete_mode: ExecutionMode) -> Vec<Menu> {
     ]
 }
 
-/// Bind native macOS keyboard shortcuts globally (`None` context so GPUI displays key
-/// equivalents inside the native menu bar) plus `Esc` inside `CleanUpApp`.
+/// Bind cross-platform keyboard shortcuts globally (`secondary` maps to `cmd` on macOS and
+/// `ctrl` on Linux/Windows) plus `Esc` inside `CleanUpApp`.
 pub fn register_key_bindings(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let fullscreen_key = "ctrl-cmd-f";
+    #[cfg(not(target_os = "macos"))]
+    let fullscreen_key = "f11";
+
     cx.bind_keys([
-        gpui::KeyBinding::new("cmd-q", Quit, None),
-        gpui::KeyBinding::new("cmd-h", HideApp, None),
-        gpui::KeyBinding::new("alt-cmd-h", HideOthers, None),
-        gpui::KeyBinding::new("shift-cmd-s", RunSmartCare, None),
-        gpui::KeyBinding::new("cmd-r", RefreshCurrent, None),
-        gpui::KeyBinding::new("cmd-.", CancelActive, None),
-        gpui::KeyBinding::new("cmd-w", CloseWindow, None),
-        gpui::KeyBinding::new("cmd-x", EditCut, None),
-        gpui::KeyBinding::new("cmd-c", EditCopy, None),
-        gpui::KeyBinding::new("cmd-v", EditPaste, None),
-        gpui::KeyBinding::new("cmd-a", EditSelectAll, None),
-        gpui::KeyBinding::new("cmd-1", Nav1, None),
-        gpui::KeyBinding::new("cmd-2", Nav2, None),
-        gpui::KeyBinding::new("cmd-3", Nav3, None),
-        gpui::KeyBinding::new("cmd-4", Nav4, None),
-        gpui::KeyBinding::new("cmd-5", Nav5, None),
-        gpui::KeyBinding::new("cmd-6", Nav6, None),
-        gpui::KeyBinding::new("cmd-7", Nav7, None),
-        gpui::KeyBinding::new("cmd-m", MinimizeWindow, None),
-        gpui::KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        gpui::KeyBinding::new("secondary-q", Quit, None),
+        gpui::KeyBinding::new("secondary-h", HideApp, None),
+        gpui::KeyBinding::new("alt-secondary-h", HideOthers, None),
+        gpui::KeyBinding::new("shift-secondary-s", RunSmartCare, None),
+        gpui::KeyBinding::new("secondary-r", RefreshCurrent, None),
+        gpui::KeyBinding::new("secondary-.", CancelActive, None),
+        gpui::KeyBinding::new("secondary-w", CloseWindow, None),
+        gpui::KeyBinding::new("secondary-x", EditCut, None),
+        gpui::KeyBinding::new("secondary-c", EditCopy, None),
+        gpui::KeyBinding::new("secondary-v", EditPaste, None),
+        gpui::KeyBinding::new("secondary-a", EditSelectAll, None),
+        gpui::KeyBinding::new("secondary-1", Nav1, None),
+        gpui::KeyBinding::new("secondary-2", Nav2, None),
+        gpui::KeyBinding::new("secondary-3", Nav3, None),
+        gpui::KeyBinding::new("secondary-4", Nav4, None),
+        gpui::KeyBinding::new("secondary-5", Nav5, None),
+        gpui::KeyBinding::new("secondary-6", Nav6, None),
+        gpui::KeyBinding::new("secondary-7", Nav7, None),
+        gpui::KeyBinding::new("secondary-m", MinimizeWindow, None),
+        gpui::KeyBinding::new(fullscreen_key, ToggleFullScreen, None),
         gpui::KeyBinding::new("escape", CancelActive, Some("CleanUpApp")),
     ]);
 }

@@ -2479,6 +2479,7 @@ mod tests {
 
         // Concurrent DoctorDone must NOT clear busy/progress state.
         state.apply_worker_message(WorkerMessage::DoctorDone(Ok(DoctorReport {
+            platform: std::env::consts::OS.to_string(),
             macos_version: "15.0".to_string(),
             arch: "aarch64".to_string(),
             sip_enabled: Some(true),
@@ -2653,6 +2654,7 @@ mod tests {
         );
 
         state.doctor_report = Some(DoctorReport {
+            platform: std::env::consts::OS.to_string(),
             macos_version: "15.0".to_string(),
             arch: "aarch64".to_string(),
             sip_enabled: Some(true),

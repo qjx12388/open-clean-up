@@ -42,7 +42,6 @@ use ocu_sys::fs_ops::{current_uid, fstatat_realdev};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -95,8 +94,8 @@ pub enum WorkerMessage {
 pub fn init_live_safety_gate(
     config: &AppConfig,
 ) -> Result<(PathBuf, Arc<RwLock<SafetyGate>>), String> {
-    let home_raw = std::env::var_os("HOME").ok_or_else(|| "HOME environment variable is not set".to_string())?;
-    let home_hint = PathBuf::from(home_raw);
+    let home_hint = ocu_sys::fs_ops::user_home_dir()
+        .ok_or_else(|| "Could not determine user home directory".to_string())?;
     let extra = config.effective_extra_protected(&[], Some(&home_hint));
     let roots = PolicyRoots::from_live_host(extra).map_err(|e| e.to_string())?;
     let canonical_home = roots.home().to_path_buf();
@@ -114,24 +113,12 @@ pub fn replace_cancel_token(slot: &mut Option<Arc<AtomicBool>>) -> Arc<AtomicBoo
     next
 }
 
-/// Reveal an existing file or directory in macOS Finder via `/usr/bin/open -R`.
+/// Reveal an existing file or directory in the OS file manager (Finder / Explorer / xdg-open).
 pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
     if std::fs::symlink_metadata(path).is_err() {
         return Err(format!("Path does not exist: {}", path.display()));
     }
-    let status = Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .status()
-        .map_err(|e| format!("Failed to spawn /usr/bin/open: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "/usr/bin/open -R exited with status {:?}",
-            status.code()
-        ))
-    }
+    ocu_sys::fs_ops::reveal_in_file_manager(path).map_err(|e| e.to_string())
 }
 
 fn open_audit_log(config: &AppConfig, home: &Path) -> AuditLog {
@@ -918,13 +905,14 @@ mod tests {
 
     fn make_sandbox() -> (tempfile::TempDir, PathBuf, AppConfig, Arc<RwLock<SafetyGate>>) {
         let tmp = tempfile::tempdir().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
+        let raw_home = fs::canonicalize(tmp.path()).unwrap();
+        let roots = PolicyRoots::for_sandbox(&raw_home, vec![]).unwrap();
+        let home = roots.home().to_path_buf();
         let audit_dir = home.join("custom_audit");
         let cfg = AppConfig {
             audit_dir: Some(audit_dir),
             ..AppConfig::default()
         };
-        let roots = PolicyRoots::for_sandbox(&home, vec![]).unwrap();
         let gate = SafetyGate::with_processes(roots, RunningProcessSnapshot::empty()).unwrap();
         (tmp, home, cfg, Arc::new(RwLock::new(gate)))
     }

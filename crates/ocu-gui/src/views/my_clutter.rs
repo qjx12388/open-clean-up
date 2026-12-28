@@ -132,10 +132,25 @@ fn render_large_files(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl In
     let state = &app.state;
     let locale = state.locale;
     let t = locale.t();
+    #[cfg(target_os = "macos")]
     let roots = [
         (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
         (locale.root_label(RootKey::Caches), state.home.join("Library/Caches")),
         (locale.root_label(RootKey::Developer), state.home.join("Library/Developer")),
+        (locale.root_label(RootKey::Home), state.home.clone()),
+    ];
+    #[cfg(target_os = "linux")]
+    let roots = [
+        (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
+        (locale.root_label(RootKey::Caches), state.home.join(".cache")),
+        (locale.root_label(RootKey::Developer), state.home.join(".cargo")),
+        (locale.root_label(RootKey::Home), state.home.clone()),
+    ];
+    #[cfg(windows)]
+    let roots = [
+        (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
+        (locale.root_label(RootKey::Caches), state.home.join("AppData/Local/Temp")),
+        (locale.root_label(RootKey::Developer), state.home.join(".cargo")),
         (locale.root_label(RootKey::Home), state.home.clone()),
     ];
 
@@ -468,10 +483,25 @@ fn render_duplicates(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl Int
     let state = &app.state;
     let locale = state.locale;
     let t = locale.t();
+    #[cfg(target_os = "macos")]
     let roots = [
         (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
         (locale.root_label(RootKey::Caches), state.home.join("Library/Caches")),
         (locale.root_label(RootKey::Developer), state.home.join("Library/Developer")),
+        (locale.root_label(RootKey::Home), state.home.clone()),
+    ];
+    #[cfg(target_os = "linux")]
+    let roots = [
+        (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
+        (locale.root_label(RootKey::Caches), state.home.join(".cache")),
+        (locale.root_label(RootKey::Developer), state.home.join(".cargo")),
+        (locale.root_label(RootKey::Home), state.home.clone()),
+    ];
+    #[cfg(windows)]
+    let roots = [
+        (locale.root_label(RootKey::Downloads), state.home.join("Downloads")),
+        (locale.root_label(RootKey::Caches), state.home.join("AppData/Local/Temp")),
+        (locale.root_label(RootKey::Developer), state.home.join(".cargo")),
         (locale.root_label(RootKey::Home), state.home.clone()),
     ];
 

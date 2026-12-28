@@ -959,32 +959,33 @@ fn render_maintenance_panel(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> g
         count_pill: Option<String>,
     }
 
-    let tasks = [
-        MaintTaskSpec {
-            id: "maint-thin",
-            sym: "◎",
-            grad: GRAD_SPACE_LENS,
-            action: MaintenanceAction::ThinSnapshots {
-                bytes: 10 * 1024 * 1024 * 1024,
-                urgency: 2,
+    let tasks: Vec<MaintTaskSpec> = MaintenanceAction::available_for_platform()
+        .iter()
+        .copied()
+        .map(|action| match action {
+            MaintenanceAction::ThinSnapshots { .. } => MaintTaskSpec {
+                id: "maint-thin",
+                sym: "◎",
+                grad: GRAD_SPACE_LENS,
+                action,
+                count_pill: Some(format_count(snapshot_count as u64)),
             },
-            count_pill: Some(format_count(snapshot_count as u64)),
-        },
-        MaintTaskSpec {
-            id: "maint-dns",
-            sym: "⚡",
-            grad: GRAD_PERFORMANCE,
-            action: MaintenanceAction::FlushDns,
-            count_pill: None,
-        },
-        MaintTaskSpec {
-            id: "maint-ql",
-            sym: "◈",
-            grad: GRAD_CLEANUP,
-            action: MaintenanceAction::ResetQuickLook,
-            count_pill: None,
-        },
-    ];
+            MaintenanceAction::FlushDns => MaintTaskSpec {
+                id: "maint-dns",
+                sym: "⚡",
+                grad: GRAD_PERFORMANCE,
+                action,
+                count_pill: None,
+            },
+            MaintenanceAction::ResetQuickLook => MaintTaskSpec {
+                id: "maint-ql",
+                sym: "◈",
+                grad: GRAD_CLEANUP,
+                action,
+                count_pill: None,
+            },
+        })
+        .collect();
 
     let mut card = theme::glass_card()
         .id("perf-maint-scroll")

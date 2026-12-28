@@ -19,5 +19,11 @@ rustc-hash.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui = { workspace = true, features = ["windows-manifest"] }
+
 [dev-dependencies]
 tempfile.workspace = true
