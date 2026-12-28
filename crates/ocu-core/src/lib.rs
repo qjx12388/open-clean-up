@@ -13,6 +13,7 @@ pub mod config;
 pub mod dupes;
 pub mod executor;
 pub mod maintenance;
+pub mod monitor;
 pub mod rules;
 pub mod scanner;
 
