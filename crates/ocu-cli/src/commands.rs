@@ -2,8 +2,8 @@
 
 use crate::cli::{
     AnalyzeArgs, CategoryArg, CleanArgs, DupesArgs, LargeArgs, MaintenanceActionArg,
-    MaintenanceArgs, OrphansArgs, RestoreArgs, ScanArgs, SnapshotSubcommand, SnapshotsArgs,
-    UninstallArgs,
+    MaintenanceArgs, MonitorArgs, OrphansArgs, RestoreArgs, ScanArgs, SnapshotSubcommand,
+    SnapshotsArgs, UninstallArgs,
 };
 use crate::format::{
     ConfirmOutcome, display_path, footprint_kind_label, format_bytes, format_unix_age,
@@ -19,7 +19,8 @@ use ocu_core::audit::AuditLog;
 use ocu_core::config::{AppConfig, expand_tilde_with_home};
 use ocu_core::dupes::find_duplicates;
 use ocu_core::executor::{ExecutableTarget, ExecutionMode, ExecutionReport, execute_targets};
-use ocu_core::maintenance::{MaintenanceAction, run_doctor, run_maintenance};
+use ocu_core::maintenance::{MaintenanceAction, list_launch_agents, run_doctor, run_maintenance};
+use ocu_core::monitor::{AlertSeverity, MonitorConfig, run_monitor};
 use ocu_core::rules::{
     RuleFilter, ScanCandidate, ScanReport, authorize_candidate, prepare_roots_for_candidates,
     scan_rules,
@@ -1370,5 +1371,118 @@ pub fn cmd_doctor(gate: &SafetyGate, config: &AppConfig, json: bool) -> Result<i
         "  Audit dir:   {}",
         display_path(&report.audit_dir, Some(gate.roots().home()))
     );
+    Ok(0)
+}
+
+/// Strictly read-only abnormal process & error log monitor (`monitor`).
+pub fn cmd_monitor(
+    args: &MonitorArgs,
+    gate: &SafetyGate,
+    json_mode: bool,
+) -> Result<i32, String> {
+    if !args.cpu_threshold.is_finite() || args.cpu_threshold <= 0.0 {
+        return Err("--cpu-threshold must be a positive finite number".to_string());
+    }
+    if args.mem_threshold_mb == Some(0) {
+        return Err("--mem-threshold-mb must be at least 1".to_string());
+    }
+    let cpu_warn = args.cpu_threshold;
+    let mem_warn = args
+        .mem_threshold_mb
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(0);
+    let cfg = MonitorConfig {
+        cpu_warn_pct: cpu_warn,
+        cpu_crit_pct: (cpu_warn * 1.8).max(cpu_warn + 20.0),
+        mem_warn_bytes: mem_warn,
+        mem_crit_bytes: mem_warn.saturating_mul(2),
+        unified_log_minutes: args.log_minutes.max(1),
+        diag_lookback_days: args.diag_days,
+        include_unified_log: !args.no_unified_log,
+        ..MonitorConfig::default()
+    };
+    let agent_labels: Vec<String> = list_launch_agents(gate.roots().home())
+        .into_iter()
+        .map(|a| a.label)
+        .collect();
+    let cancel = AtomicBool::new(false);
+    let report = run_monitor(gate.roots().home(), &cfg, &agent_labels, &cancel)
+        .map_err(|e| e.to_string())?;
+
+    if json_mode {
+        let out = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{out}");
+        return Ok(0);
+    }
+
+    println!(
+        "open-clean-up Monitor (read-only) — {} processes, {} diag reports, {} log events ({} ms)",
+        report.total_processes_scanned,
+        report.diag_reports_scanned,
+        report.unified_log_events_scanned,
+        report.elapsed_ms
+    );
+    println!(
+        "  Host: {} cores | RAM {} | Alerts: {} critical, {} warning",
+        report.cpu_cores,
+        format_bytes(report.total_ram_bytes),
+        report.critical_count,
+        report.warning_count
+    );
+
+    println!("\nAbnormal Processes ({}):", report.abnormal_processes.len());
+    if report.abnormal_processes.is_empty() {
+        println!("  None — all scanned processes look healthy.");
+    } else {
+        for p in &report.abnormal_processes {
+            let sev = match p.severity {
+                AlertSeverity::Critical => "CRIT",
+                AlertSeverity::Warning => "WARN",
+                AlertSeverity::Info => "INFO",
+            };
+            let title = p.app_name.as_deref().unwrap_or(&p.name);
+            let prot = if p.is_system_protected { " [protected]" } else { "" };
+            println!(
+                "  [{sev}] PID {:<6} {title}{prot} — {:?} | {}",
+                p.pid, p.anomaly, p.summary
+            );
+            println!("         Fix: {}", p.recommendation.title);
+            if let Some(cmd) = &p.recommendation.command_hint {
+                println!("         Hint: {cmd}");
+            }
+        }
+    }
+
+    println!("\nError Logs & Diagnostic Reports ({}):", report.error_logs.len());
+    if report.error_logs.is_empty() {
+        println!("  None — no recent crashes or error bursts found.");
+    } else {
+        for e in &report.error_logs {
+            let sev = match e.severity {
+                AlertSeverity::Critical => "CRIT",
+                AlertSeverity::Warning => "WARN",
+                AlertSeverity::Info => "INFO",
+            };
+            let label = e.app_name.as_deref().unwrap_or(&e.process_name);
+            println!(
+                "  [{sev}] {:<12} {label} (x{}, {} fault) — {}",
+                format!("{:?}", e.kind),
+                e.count,
+                e.fault_count,
+                e.message
+            );
+            println!("         Fix: {}", e.recommendation.title);
+            if let Some(path) = &e.report_path {
+                println!("         Report: {}", display_path(path, Some(gate.roots().home())));
+            }
+        }
+    }
+
+    if !report.warnings.is_empty() {
+        println!("\nWarnings:");
+        for w in &report.warnings {
+            println!("  - {w}");
+        }
+    }
     Ok(0)
 }

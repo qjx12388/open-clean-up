@@ -122,6 +122,25 @@ fn test_clap_subcommand_parsing() {
     assert!(
         Cli::try_parse_from(["open-clean-up", "snapshots", "thin", "--urgency", "9"]).is_err()
     );
+
+    let c = Cli::try_parse_from([
+        "open-clean-up",
+        "monitor",
+        "--cpu-threshold",
+        "90",
+        "--log-minutes",
+        "5",
+        "--no-unified-log",
+    ])
+    .unwrap();
+    match c.command {
+        Some(Command::Monitor(a)) => {
+            assert!((a.cpu_threshold - 90.0).abs() < 0.01);
+            assert_eq!(a.log_minutes, 5);
+            assert!(a.no_unified_log);
+        }
+        other => panic!("expected Monitor, got {other:?}"),
+    }
 }
 
 #[test]
@@ -597,4 +616,54 @@ fn test_real_e2e_trash_and_restore_via_binary() {
     assert!(!trashed_path.exists(), "trashed copy must be gone from ~/.Trash");
 
     cleanup_guard.0 = None;
+}
+
+#[test]
+fn test_monitor_json_schema() {
+    let (_tmp, home, xdg, _audit) = setup_sandbox();
+    let out = ProcCommand::new(bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["monitor", "--no-unified-log", "--json"])
+        .output()
+        .expect("run monitor --json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    assert!(!stdout.contains('\x1b'));
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("valid monitor JSON");
+    assert!(v["total_processes_scanned"].as_u64().unwrap_or(0) > 0);
+    assert!(v["abnormal_processes"].is_array());
+    assert!(v["error_logs"].is_array());
+}
+
+#[test]
+fn test_monitor_rejects_invalid_thresholds() {
+    let (_tmp, home, xdg, _audit) = setup_sandbox();
+    let cpu_out = ProcCommand::new(bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["monitor", "--cpu-threshold", "0", "--no-unified-log"])
+        .output()
+        .expect("run monitor --cpu-threshold 0");
+    assert!(!cpu_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&cpu_out.stderr)
+            .contains("--cpu-threshold must be a positive finite number")
+    );
+
+    let mem_out = ProcCommand::new(bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["monitor", "--mem-threshold-mb", "0", "--no-unified-log"])
+        .output()
+        .expect("run monitor --mem-threshold-mb 0");
+    assert!(!mem_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&mem_out.stderr)
+            .contains("--mem-threshold-mb must be at least 1")
+    );
 }

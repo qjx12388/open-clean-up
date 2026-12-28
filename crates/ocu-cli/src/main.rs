@@ -131,6 +131,7 @@ fn main() -> ExitCode {
         Some(Command::Restore(args)) => commands::cmd_restore(&args, &gate, &config, cli.json),
         Some(Command::Snapshots(args)) => commands::cmd_snapshots(&args, cli.json),
         Some(Command::Maintenance(args)) => commands::cmd_maintenance(&args, cli.json),
+        Some(Command::Monitor(args)) => commands::cmd_monitor(&args, &gate, cli.json),
         Some(Command::Doctor) => commands::cmd_doctor(&gate, &config, cli.json),
     };
 

@@ -57,8 +57,34 @@ pub enum Command {
     /// Preview or run modern macOS troubleshooting actions (flush-dns, reset-quicklook).
     Maintenance(MaintenanceArgs),
 
+    /// Monitor live abnormal processes, DiagnosticReports crashes, and Unified Log error bursts.
+    Monitor(MonitorArgs),
+
     /// Run strictly read-only host, kernel capability, SIP/FDA, and APFS diagnostics.
     Doctor,
+}
+
+#[derive(Debug, Args)]
+pub struct MonitorArgs {
+    /// CPU percent warning threshold for flagging live processes.
+    #[arg(long, default_value_t = 80.0)]
+    pub cpu_threshold: f32,
+
+    /// Optional RSS memory warning threshold in MiB (defaults to auto based on host RAM).
+    #[arg(long)]
+    pub mem_threshold_mb: Option<u64>,
+
+    /// Lookback window in minutes for macOS Unified Log error/fault bursts.
+    #[arg(long, default_value_t = 10)]
+    pub log_minutes: u32,
+
+    /// Lookback window in days for ~/Library and /Library DiagnosticReports.
+    #[arg(long, default_value_t = 7)]
+    pub diag_days: u64,
+
+    /// Skip querying `/usr/bin/log show` (faster process + DiagnosticReports-only check).
+    #[arg(long)]
+    pub no_unified_log: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
