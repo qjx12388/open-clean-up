@@ -60,6 +60,7 @@ struct AllowlistException {
 }
 
 /// System-wide immutable subtrees (SSV, SIP `rootless.conf`, system DBs, system keychains).
+#[cfg(target_os = "macos")]
 const SYSTEM_SUBTREE_BLOCKED: &[&str] = &[
     "/System",
     "/bin",
@@ -122,6 +123,7 @@ const SYSTEM_SUBTREE_BLOCKED: &[&str] = &[
 ];
 
 /// System-wide directories whose deletion as a root is forbidden (though scoped children may exist).
+#[cfg(target_os = "macos")]
 const SYSTEM_ROOT_PROTECTED: &[&str] = &[
     "/",
     "/Applications",
@@ -147,6 +149,7 @@ const SYSTEM_ROOT_PROTECTED: &[&str] = &[
 ];
 
 /// User-home relative subtrees that MUST NEVER be deleted by `open-clean-up` under any mode.
+#[cfg(target_os = "macos")]
 const USER_SUBTREE_BLOCKED_REL: &[&str] = &[
     // Credentials, keys, tokens, wallets, executables
     "Library/Keychains",
@@ -243,6 +246,7 @@ const USER_SUBTREE_BLOCKED_REL: &[&str] = &[
 
 /// User-home relative root directories whose own inode must NEVER be deleted
 /// (safe descendants may be cleaned only under matching allowlist/delete scopes).
+#[cfg(target_os = "macos")]
 const USER_ROOT_PROTECTED_REL: &[&str] = &[
     "",
     "Applications",
@@ -277,17 +281,212 @@ const USER_CONTENT_ROOTS_REL: &[&str] = &[
     "Pictures",
     "Movies",
     "Music",
+    "Videos",
     "Public",
 ];
 
+#[cfg(target_os = "linux")]
+const SYSTEM_SUBTREE_BLOCKED: &[&str] = &[
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/sys",
+    "/usr/bin",
+    "/usr/include",
+    "/usr/lib",
+    "/usr/lib32",
+    "/usr/lib64",
+    "/usr/libexec",
+    "/usr/local/bin",
+    "/usr/local/lib",
+    "/usr/local/sbin",
+    "/usr/sbin",
+    "/usr/share",
+    "/usr/src",
+    "/var/backups",
+    "/var/db",
+    "/var/lib",
+    "/var/local",
+    "/var/lock",
+    "/var/mail",
+    "/var/opt",
+    "/var/run",
+    "/var/spool",
+    "/snap",
+];
+
+#[cfg(target_os = "linux")]
+const SYSTEM_ROOT_PROTECTED: &[&str] = &[
+    "/",
+    "/home",
+    "/opt",
+    "/srv",
+    "/tmp",
+    "/usr",
+    "/usr/local",
+    "/var",
+    "/var/cache",
+    "/var/log",
+    "/var/tmp",
+    "/mnt",
+    "/media",
+];
+
+#[cfg(target_os = "linux")]
+const USER_SUBTREE_BLOCKED_REL: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".azure",
+    ".gcloud",
+    ".config/gh",
+    ".docker/config.json",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    ".cargo/bin",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".local/bin",
+    ".local/share/keyrings",
+    ".password-store",
+    ".1password",
+    ".mozilla/firefox",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".gitconfig",
+    ".gitignore_global",
+    ".vimrc",
+    ".tmux.conf",
+    ".config/open-clean-up",
+    ".local/state/open-clean-up",
+    "Dropbox",
+    "OneDrive",
+    "Google Drive",
+];
+
+#[cfg(target_os = "linux")]
+const USER_ROOT_PROTECTED_REL: &[&str] = &[
+    "",
+    ".cache",
+    ".cargo",
+    ".config",
+    ".local",
+    ".local/share",
+    ".local/share/Trash",
+    ".local/share/Trash/files",
+    ".local/state",
+    ".var",
+    ".var/app",
+    "go",
+    "go/pkg",
+];
+
+#[cfg(windows)]
+const SYSTEM_SUBTREE_BLOCKED: &[&str] = &[
+    r"C:\Windows\System32",
+    r"C:\Windows\SysWOW64",
+    r"C:\Windows\WinSxS",
+    r"C:\Windows\Boot",
+    r"C:\Windows\Fonts",
+    r"C:\Windows\INF",
+    r"C:\Windows\Installer",
+    r"C:\Windows\Security",
+    r"C:\Windows\SystemApps",
+    r"C:\Windows\SystemResources",
+    r"C:\Program Files\Windows Defender",
+    r"C:\Program Files\WindowsApps",
+    r"C:\ProgramData\Microsoft\Crypto",
+    r"C:\ProgramData\Microsoft\Protect",
+    r"C:\System Volume Information",
+    r"C:\Recovery",
+    r"C:\$Recycle.Bin",
+    r"C:\PerfLogs",
+];
+
+#[cfg(windows)]
+const SYSTEM_ROOT_PROTECTED: &[&str] = &[
+    r"C:\",
+    r"C:\Windows",
+    r"C:\Windows\Temp",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)",
+    r"C:\ProgramData",
+    r"C:\Users",
+];
+
+#[cfg(windows)]
+const USER_SUBTREE_BLOCKED_REL: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".azure",
+    ".gcloud",
+    ".docker/config.json",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    ".cargo/bin",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".gitconfig",
+    "AppData/Roaming/Microsoft/Credentials",
+    "AppData/Roaming/Microsoft/Crypto",
+    "AppData/Roaming/Microsoft/Protect",
+    "AppData/Roaming/Microsoft/Vault",
+    "AppData/Local/Microsoft/Credentials",
+    "AppData/Local/Microsoft/Vault",
+    "AppData/Roaming/open-clean-up",
+    "AppData/Local/open-clean-up",
+    "OneDrive",
+    "Dropbox",
+    "Google Drive",
+    "NTUSER.DAT",
+];
+
+#[cfg(windows)]
+const USER_ROOT_PROTECTED_REL: &[&str] = &[
+    "",
+    "AppData",
+    "AppData/Local",
+    "AppData/Local/Temp",
+    "AppData/LocalLow",
+    "AppData/Roaming",
+    ".cache",
+    ".cargo",
+    ".config",
+    ".nuget",
+    "go",
+    "go/pkg",
+];
+
 /// Directories that hold mixed user/app state and MUST NOT be anchored under bulk cache/temp scopes.
+#[cfg(target_os = "macos")]
 const MIXED_STATE_ANCHOR_RESTRICTED_SYSTEM: &[&str] = &[
     "/Library/Application Support",
     "/Library/LaunchAgents",
     "/Library/LaunchDaemons",
     "/Library/Preferences",
 ];
+#[cfg(not(target_os = "macos"))]
+const MIXED_STATE_ANCHOR_RESTRICTED_SYSTEM: &[&str] = &[];
 
+#[cfg(target_os = "macos")]
 const MIXED_STATE_ANCHOR_RESTRICTED_USER_REL: &[&str] = &[
     "Library/Application Support",
     "Library/Containers",
@@ -296,15 +495,23 @@ const MIXED_STATE_ANCHOR_RESTRICTED_USER_REL: &[&str] = &[
     "Library/LaunchAgents",
     "Library/Preferences",
 ];
+#[cfg(target_os = "linux")]
+const MIXED_STATE_ANCHOR_RESTRICTED_USER_REL: &[&str] = &[".config", ".local/share"];
+#[cfg(windows)]
+const MIXED_STATE_ANCHOR_RESTRICTED_USER_REL: &[&str] = &["AppData/Roaming", "AppData/Local"];
 
 /// Directories in which Apple-owned entries (`com.apple.*`, `group.com.apple.*`,
 /// `.GlobalPreferences*`, `loginwindow*`) are hard-blocked.
+#[cfg(target_os = "macos")]
 const APPLE_PREFIX_GUARDED_SYSTEM: &[&str] = &[
     "/Library/LaunchAgents",
     "/Library/LaunchDaemons",
     "/Library/Preferences",
 ];
+#[cfg(not(target_os = "macos"))]
+const APPLE_PREFIX_GUARDED_SYSTEM: &[&str] = &[];
 
+#[cfg(target_os = "macos")]
 const APPLE_PREFIX_GUARDED_USER_REL: &[&str] = &[
     "Library/LaunchAgents",
     "Library/Preferences",
@@ -312,6 +519,8 @@ const APPLE_PREFIX_GUARDED_USER_REL: &[&str] = &[
     "Library/Group Containers",
     "Library/GroupContainersAlias",
 ];
+#[cfg(not(target_os = "macos"))]
+const APPLE_PREFIX_GUARDED_USER_REL: &[&str] = &[];
 
 impl HardDenylist {
     /// Build the immutable denylist anchored to `home`, optional Darwin temp/cache dirs,
@@ -757,7 +966,7 @@ fn is_strict_volume_trash_child(key: &str) -> bool {
         && !item.is_empty()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

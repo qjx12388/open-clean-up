@@ -119,7 +119,23 @@ impl RunningProcessSnapshot {
         if norm.is_empty() {
             return false;
         }
-        self.running_exec_names.contains(&norm) || self.running_bundle_names.contains(&norm)
+        if self.running_exec_names.contains(&norm) || self.running_bundle_names.contains(&norm) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(stem) = norm.strip_suffix(".exe") {
+                if self.running_exec_names.contains(stem) {
+                    return true;
+                }
+            } else {
+                let with_exe = format!("{norm}.exe");
+                if self.running_exec_names.contains(&with_exe) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Check if a bundle identifier (e.g. `"com.google.Chrome"`) is known to be running.

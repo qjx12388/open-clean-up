@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Known macOS firmlink roots on `/System/Volumes/Data` (verified from `/usr/share/firmlinks`).
 /// Used as a lexical defense-in-depth layer *on top of* kernel `fcntl(F_GETPATH)`.
+#[cfg(target_os = "macos")]
 const KNOWN_FIRMLINK_PREFIXES: &[&str] = &[
     "appleinternal",
     "applications",
@@ -74,7 +75,16 @@ pub fn normalize_component(s: &str) -> String {
 ///    and `/system/volumes/data/<firmlink>` -> `/<firmlink>` so even pre-open string checks
 ///    cannot be bypassed by firmlink or symlink aliases.
 pub fn normalize_policy_key(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let raw_cow = path.to_string_lossy();
+    // Normalize Windows separators and extended-length `\\?\` / `//?/` prefixes.
+    let replaced = raw_cow.replace('\\', "/");
+    let raw = if let Some(rest) = replaced.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = replaced.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        replaced
+    };
     let is_abs = raw.starts_with('/');
 
     let mut parts: Vec<String> = Vec::new();
@@ -99,11 +109,19 @@ pub fn normalize_policy_key(path: &Path) -> String {
         key.push_str(p);
     }
 
-    canonicalize_macos_lexical_aliases(&key)
+    #[cfg(target_os = "macos")]
+    {
+        canonicalize_macos_lexical_aliases(&key)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        key
+    }
 }
 
 /// Collapse macOS well-known root symlink aliases (`/var`, `/tmp`, `/etc`) and Data-volume
 /// firmlink prefixes (`/system/volumes/data/<firmlink>`) on an already-normalized lowercase key.
+#[cfg(target_os = "macos")]
 pub(crate) fn canonicalize_macos_lexical_aliases(key: &str) -> String {
     // 1. Collapse `/system/volumes/data/<firmlink>...` -> `/<firmlink>...`
     let after_firmlink = if let Some(rest) = key.strip_prefix("/system/volumes/data/") {
@@ -162,6 +180,7 @@ pub fn is_strict_descendant(candidate: &str, prefix: &str) -> bool {
 }
 
 #[inline]
+#[cfg(target_os = "macos")]
 fn is_same_or_descendant_rel(candidate: &str, prefix: &str) -> bool {
     if candidate == prefix {
         return true;
@@ -271,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn collapses_firmlinks_and_root_symlinks() {
         assert_eq!(
             normalize_policy_key(Path::new("/System/Volumes/Data/Users/Alice/.ssh")),

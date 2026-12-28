@@ -1,4 +1,5 @@
-//! Adversarial filesystem test suite (`T1`–`T11`) for `ocu-safety`.
+//! Adversarial macOS APFS filesystem test suite (`T1`–`T11`) for `ocu-safety`.
+#![cfg(target_os = "macos")]
 //!
 //! All tests run inside isolated `tempfile::TempDir` sandboxes on real APFS using injectable
 //! `PolicyRoots` — zero real user or system files are ever modified or deleted.
@@ -59,7 +60,7 @@ fn scan_entry_at(root: &VerifiedRootDir, rel: &str) -> ScanEntry {
     let rel_path = RelativeNoDotDot::new(rel).expect("valid rel_path");
     let st = if let Some(parent) = rel_path.parent() {
         let pfd = openat_dir_beneath(root.as_fd(), parent).expect("open parent");
-        fstatat_realdev(std::os::fd::AsFd::as_fd(&pfd), rel_path.file_name())
+        fstatat_realdev(pfd.as_handle(), rel_path.file_name())
             .expect("fstatat child")
     } else {
         fstatat_realdev(root.as_fd(), rel_path.file_name()).expect("fstatat direct child")
@@ -278,7 +279,7 @@ fn t3_concurrent_toctou_race_1000_iterations() {
                 continue;
             }
         };
-        let st = match fstatat_realdev(std::os::fd::AsFd::as_fd(&pfd), OsStr::new("target.txt")) {
+        let st = match fstatat_realdev(pfd.as_handle(), OsStr::new("target.txt")) {
             Ok(s) => s,
             Err(_) => {
                 blocked_or_raced += 1;

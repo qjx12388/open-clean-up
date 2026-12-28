@@ -6,10 +6,9 @@
 
 use crate::bundle::{has_signed_bundle_ancestor, is_app_bundle_root};
 use crate::denylist::{DenylistHit, HardDenylist};
-use crate::normalize::{
-    append_normalized_component, canonicalize_macos_lexical_aliases, is_same_or_descendant,
-    normalize_policy_key,
-};
+use crate::normalize::{append_normalized_component, is_same_or_descendant, normalize_policy_key};
+#[cfg(target_os = "macos")]
+use crate::normalize::canonicalize_macos_lexical_aliases;
 use crate::processes::RunningProcessSnapshot;
 use ocu_sys::SysError;
 use ocu_sys::bulk::{BulkEntry, ObjType};
@@ -18,9 +17,9 @@ use ocu_sys::constants::{
     UF_DATAVAULT, UF_IMMUTABLE,
 };
 use ocu_sys::fs_ops::{
-    RealStat, current_uid, fd_getpath, fstat_fd_realdev, fstatat_realdev, fstatfs_info,
-    lstat_realdev, open_dir_nofollow_any, open_evtonly_nofollow, openat_dir_beneath, rename_excl,
-    unlinkat_safe, volume_case_sensitive,
+    DirHandle, DirHandleRef, RealStat, current_uid, fd_getpath, fstat_fd_realdev, fstatat_realdev,
+    fstatfs_info, lstat_realdev, open_dir_nofollow_any, open_evtonly_nofollow, openat_dir_beneath,
+    rename_excl, unlinkat_safe, user_home_dir, volume_case_sensitive,
 };
 use ocu_sys::iopolicy::disable_dataless_materialization;
 use ocu_sys::process::has_open_fd_for_uid;
@@ -28,24 +27,19 @@ use ocu_sys::trash::trash_item;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use thiserror::Error;
-
-/// Darwin errno values verified against `$(xcrun --show-sdk-path)/usr/include/sys/errno.h`.
-const ERRNO_ENOENT: i32 = 2;
-const ERRNO_EBUSY: i32 = 16;
-const ERRNO_EEXIST: i32 = 17;
-const ERRNO_ENOTDIR: i32 = 20;
-const ERRNO_ELOOP: i32 = 62;
-const ERRNO_ENOTCAPABLE: i32 = 107;
 
 /// Filesystem types unconditionally rejected as cleanable anchor roots (virtual, network, FSKit, FUSE).
 const DISALLOWED_FS_TYPES: &[&str] = &[
+    // macOS
     "devfs", "autofs", "nfs", "smbfs", "afpfs", "webdav", "devicefs", "fdesc", "fusefs", "macfuse",
     "osxfuse", "volfs", "synthfs", "nullfs", "lofs",
+    // Linux
+    "proc", "sysfs", "devtmpfs", "fuse", "fuseblk", "cifs", "smb3", "nfs4", "sshfs",
+    "gvfsd-fuse", "overlay", "squashfs",
+    // Windows
+    "remote", "cdrom",
 ];
 
 /// Canonical 5-level safety classification shared across `ocu-safety`, `ocu-core`, and `ocu-cli`.
@@ -269,57 +263,88 @@ impl RelativeNoDotDot {
     /// Validate and construct a [`RelativeNoDotDot`] from a relative path.
     pub fn new(path: impl AsRef<Path>) -> Result<Self, SafetyError> {
         let os = path.as_ref().as_os_str();
-        let bytes = os.as_bytes();
-        if bytes.is_empty() {
+        let s = os.to_str().ok_or_else(|| {
+            SafetyError::InvalidRelativePath(format!("non-UTF-8 relative path: {:?}", os))
+        })?;
+        if s.is_empty() {
             return Err(SafetyError::InvalidRelativePath(
                 "empty relative path (cannot target anchor root itself)".to_string(),
             ));
         }
-        if bytes.contains(&0) {
+        if s.contains('\0') {
             return Err(SafetyError::InvalidRelativePath(
                 "interior NUL byte disallowed".to_string(),
             ));
         }
-        if bytes.starts_with(b"/") || bytes.ends_with(b"/") {
+        if s.starts_with('/') || s.ends_with('/') {
             return Err(SafetyError::InvalidRelativePath(format!(
-                "leading or trailing slash disallowed: {:?}",
+                "leading/trailing slash disallowed: {:?}",
                 os
             )));
         }
-        let s = os.to_str().ok_or_else(|| {
-            SafetyError::InvalidRelativePath(format!("non-UTF-8 relative path: {:?}", os))
-        })?;
-        for seg in s.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." {
+        #[cfg(unix)]
+        if s.contains('\\') {
+            return Err(SafetyError::InvalidRelativePath(format!(
+                "backslash disallowed: {:?}",
+                os
+            )));
+        }
+        #[cfg(windows)]
+        if s.ends_with('\\') || s.contains(':') {
+            return Err(SafetyError::InvalidRelativePath(format!(
+                "trailing backslash or drive/stream colon disallowed in relative path: {:?}",
+                os
+            )));
+        }
+        let segments: Vec<&str> = if cfg!(windows) {
+            s.split(['/', '\\']).collect()
+        } else {
+            s.split('/').collect()
+        };
+        for seg in &segments {
+            if seg.is_empty() || *seg == "." || *seg == ".." {
                 return Err(SafetyError::InvalidRelativePath(format!(
                     "disallowed path segment {:?} in {:?}",
                     seg, s
                 )));
             }
         }
+        let normalized = if cfg!(windows) {
+            segments.join("/")
+        } else {
+            s.to_string()
+        };
         Ok(Self {
-            inner: PathBuf::from(s),
+            inner: PathBuf::from(normalized),
         })
     }
 
-    /// Construct from a single filename component (must not contain `/`, `.`, `..`, or NUL).
+    /// Construct from a single filename component (must not contain `/`, `\`, `.`, `..`, or NUL).
     pub fn single(name: impl AsRef<OsStr>) -> Result<Self, SafetyError> {
         let os = name.as_ref();
-        if os.as_bytes().contains(&b'/') {
+        let s = os.to_str().ok_or_else(|| {
+            SafetyError::InvalidRelativePath(format!("non-UTF-8 component: {:?}", os))
+        })?;
+        if s.contains('/') || s.contains('\\') {
             return Err(SafetyError::InvalidRelativePath(format!(
-                "single component contains slash: {:?}",
+                "single component contains path separator: {:?}",
                 os
             )));
         }
-        Self::new(Path::new(os))
+        Self::new(Path::new(s))
     }
 
     /// Append one validated single component to form a deeper [`RelativeNoDotDot`].
     pub fn join_single(&self, name: impl AsRef<OsStr>) -> Result<Self, SafetyError> {
         let child = Self::single(name)?;
-        let mut combined = self.inner.clone();
-        combined.push(child.inner);
-        Ok(Self { inner: combined })
+        let combined = format!(
+            "{}/{}",
+            self.inner.to_string_lossy(),
+            child.inner.to_string_lossy()
+        );
+        Ok(Self {
+            inner: PathBuf::from(combined),
+        })
     }
 
     #[inline]
@@ -362,24 +387,23 @@ pub struct CanonicalPath {
 }
 
 impl CanonicalPath {
-    /// Resolve canonical path from an already-open descriptor via Darwin `fcntl(fd, F_GETPATH)`.
-    pub fn from_open_fd(fd: BorrowedFd<'_>) -> Result<Self, SafetyError> {
+    /// Resolve canonical path from an already-open directory handle.
+    pub fn from_open_fd(fd: DirHandleRef<'_>) -> Result<Self, SafetyError> {
         let path = fd_getpath(fd)?;
         let policy_key = normalize_policy_key(&path);
         Ok(Self { path, policy_key })
     }
 
-    /// Open a directory refusing symlinks anywhere (`O_NOFOLLOW_ANY`) and resolve via `F_GETPATH`.
+    /// Open a directory refusing symlinks anywhere and resolve via OS handle path lookup.
     pub fn from_dir_path(path: &Path) -> Result<Self, SafetyError> {
         let fd = open_dir_nofollow_any(path)?;
-        Self::from_open_fd(fd.as_fd())
+        Self::from_open_fd(fd.as_handle())
     }
 
-    /// Open any existing path without following a terminal symlink (`O_EVTONLY | O_NOFOLLOW`)
-    /// and resolve via `F_GETPATH`.
+    /// Open any existing path without following a terminal symlink and resolve its canonical path.
     pub fn from_existing_path_nofollow(path: &Path) -> Result<Self, SafetyError> {
         let fd = open_evtonly_nofollow(path)?;
-        Self::from_open_fd(fd.as_fd())
+        Self::from_open_fd(fd.as_handle())
     }
 
     /// Join a validated [`RelativeNoDotDot`] onto an already-canonicalized parent path in
@@ -438,17 +462,44 @@ impl PolicyRoots {
     /// Discover roots from the live macOS host (`HOME`, `DARWIN_USER_TEMP_DIR`/`TMPDIR`,
     /// `DARWIN_USER_CACHE_DIR`, and `real_dev` of `/`).
     pub fn from_live_host(extra_protected: Vec<PathBuf>) -> Result<Self, SafetyError> {
-        let home_raw = std::env::var_os("HOME").ok_or(SafetyError::HomeNotFound)?;
-        let home_path = PathBuf::from(home_raw);
+        let home_path = user_home_dir().ok_or(SafetyError::HomeNotFound)?;
         let home = canonicalize_startup_dir(&home_path)?;
 
-        let darwin_temp_dir = query_getconf_dir("DARWIN_USER_TEMP_DIR")
-            .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))
-            .map(|p| normalize_var_symlink_prefix(&p));
-        let darwin_cache_dir = query_getconf_dir("DARWIN_USER_CACHE_DIR")
-            .map(|p| normalize_var_symlink_prefix(&p));
+        #[cfg(target_os = "macos")]
+        let (darwin_temp_dir, darwin_cache_dir, ssv_real_dev) = (
+            query_getconf_dir("DARWIN_USER_TEMP_DIR")
+                .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))
+                .map(|p| normalize_var_symlink_prefix(&p)),
+            query_getconf_dir("DARWIN_USER_CACHE_DIR").map(|p| normalize_var_symlink_prefix(&p)),
+            lstat_realdev(Path::new("/")).ok().map(|st| st.real_dev),
+        );
 
-        let ssv_real_dev = lstat_realdev(Path::new("/")).ok().map(|st| st.real_dev);
+        #[cfg(target_os = "linux")]
+        let (darwin_temp_dir, darwin_cache_dir, ssv_real_dev) = (
+            std::env::var_os("TMPDIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(PathBuf::from("/tmp"))),
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(home.join(".cache"))),
+            None,
+        );
+
+        #[cfg(windows)]
+        let (darwin_temp_dir, darwin_cache_dir, ssv_real_dev) = (
+            std::env::var_os("TEMP")
+                .or_else(|| std::env::var_os("TMP"))
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(home.join("AppData/Local/Temp"))),
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(home.join("AppData/Local"))),
+            None,
+        );
 
         let extra_canonical = extra_protected
             .into_iter()
@@ -464,14 +515,17 @@ impl PolicyRoots {
         })
     }
 
-    /// Construct isolated roots anchored to a test sandbox directory on APFS (zero mutations
-    /// to real user/system paths; still inherits live `/` SSV `real_dev` so `I2` is active).
+    /// Construct isolated roots anchored to a test sandbox directory (zero mutations
+    /// to real user/system paths; inherits live `/` SSV `real_dev` on macOS).
     pub fn for_sandbox(
         sandbox_home: impl AsRef<Path>,
         extra_protected: Vec<PathBuf>,
     ) -> Result<Self, SafetyError> {
         let home = canonicalize_startup_dir(sandbox_home.as_ref())?;
+        #[cfg(target_os = "macos")]
         let ssv_real_dev = lstat_realdev(Path::new("/")).ok().map(|st| st.real_dev);
+        #[cfg(not(target_os = "macos"))]
+        let ssv_real_dev = None;
         let extra_canonical = extra_protected
             .into_iter()
             .map(|p| normalize_var_symlink_prefix(&p))
@@ -536,7 +590,7 @@ impl PolicyRoots {
 /// - Not lie inside any signed macOS bundle.
 #[derive(Debug)]
 pub struct VerifiedRootDir {
-    fd: OwnedFd,
+    fd: DirHandle,
     canonical: CanonicalPath,
     st_dev: i32,
     real_dev: i32,
@@ -553,11 +607,11 @@ impl VerifiedRootDir {
         scope: AllowlistScope,
         gate: &SafetyGate,
     ) -> Result<Self, SafetyError> {
-        // 1. Open refusing any symlink along the path (`O_NOFOLLOW_ANY` / component walk).
+        // 1. Open refusing any symlink along the path.
         let fd = open_dir_nofollow_any(path)?;
 
         // 2. Validate mount properties (`I2`).
-        let mnt = fstatfs_info(fd.as_fd())?;
+        let mnt = fstatfs_info(fd.as_handle())?;
         if !mnt.is_local {
             return Err(SafetyError::NonLocalMount {
                 path: path.to_path_buf(),
@@ -577,8 +631,8 @@ impl VerifiedRootDir {
             });
         }
 
-        // 3. Validate true physical device (`AT_REALDEV` / `ATTR_CMNEXT_REALDEVID`) and BSD flags.
-        let st = fstat_fd_realdev(fd.as_fd())?;
+        // 3. Validate true physical device and flags.
+        let st = fstat_fd_realdev(fd.as_handle())?;
         if gate.is_ssv_dev(st.real_dev) {
             return Err(SafetyError::SealedSystemVolume {
                 path: path.to_path_buf(),
@@ -589,8 +643,6 @@ impl VerifiedRootDir {
                 path: path.to_path_buf(),
             });
         }
-        // Note: `SF_NOUNLINK` is allowed on anchor directories like `/Applications` or `/Library`
-        // because anchor roots themselves can NEVER be deleted; `SF_RESTRICTED`/`UF_DATAVAULT`/etc. are blocked.
         const ROOT_DISALLOWED_FLAGS: u32 =
             SF_RESTRICTED | SF_FIRMLINK | SF_IMMUTABLE | UF_IMMUTABLE | UF_DATAVAULT;
         if (st.flags & ROOT_DISALLOWED_FLAGS) != 0 {
@@ -600,8 +652,8 @@ impl VerifiedRootDir {
             });
         }
 
-        // 4. Canonicalize via kernel `F_GETPATH` and validate against denylist, bundle rules, & inode pins.
-        let canonical = CanonicalPath::from_open_fd(fd.as_fd())?;
+        // 4. Canonicalize via OS handle path and validate against denylist, bundle rules, & inode pins.
+        let canonical = CanonicalPath::from_open_fd(fd.as_handle())?;
         if has_signed_bundle_ancestor(canonical.as_path())
             || is_app_bundle_root(canonical.as_path())
         {
@@ -621,7 +673,7 @@ impl VerifiedRootDir {
             });
         }
 
-        let case_sensitive = volume_case_sensitive(fd.as_fd()).unwrap_or(false);
+        let case_sensitive = volume_case_sensitive(fd.as_handle()).unwrap_or(false);
 
         Ok(Self {
             fd,
@@ -636,8 +688,8 @@ impl VerifiedRootDir {
     }
 
     #[inline]
-    pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+    pub fn as_fd(&self) -> DirHandleRef<'_> {
+        self.fd.as_handle()
     }
 
     #[inline]
@@ -820,7 +872,7 @@ impl<'a> DeletionPermit<'a> {
 /// to deletion by [`SafetyGate::verify_and_open_parent`].
 #[derive(Debug)]
 pub struct VerifiedParent {
-    parent_fd: OwnedFd,
+    parent_fd: DirHandle,
     parent_canonical: CanonicalPath,
     parent_synth_dev: i32,
     entry_name: OsString,
@@ -830,8 +882,8 @@ pub struct VerifiedParent {
 
 impl VerifiedParent {
     #[inline]
-    pub fn parent_fd(&self) -> BorrowedFd<'_> {
-        self.parent_fd.as_fd()
+    pub fn parent_fd(&self) -> DirHandleRef<'_> {
+        self.parent_fd.as_handle()
     }
 
     #[inline]
@@ -1206,7 +1258,7 @@ impl SafetyGate {
 
         // Verify parent directory's physical device, pinned inodes, and canonical path.
         let parent_stat =
-            fstat_fd_realdev(parent_fd.as_fd()).map_err(|e| BlockedReason::IoFailed(e.to_string()))?;
+            fstat_fd_realdev(parent_fd.as_handle()).map_err(|e| BlockedReason::IoFailed(e.to_string()))?;
         if self.is_ssv_dev(parent_stat.real_dev) {
             return Err(BlockedReason::SealedSystemVolume);
         }
@@ -1220,7 +1272,7 @@ impl SafetyGate {
             return Err(BlockedReason::PinnedProtectedInode);
         }
 
-        let parent_canonical = CanonicalPath::from_open_fd(parent_fd.as_fd())
+        let parent_canonical = CanonicalPath::from_open_fd(parent_fd.as_handle())
             .map_err(|e| BlockedReason::ToctouSymlinkOrEscape(e.to_string()))?;
 
         // Ensure `parent_canonical` still lives strictly inside (or equals) `permit.root.canonical`.
@@ -1241,10 +1293,10 @@ impl SafetyGate {
             ));
         }
 
-        // Re-stat the target entry via `fstatat(parent_fd, name, AT_SYMLINK_NOFOLLOW | AT_REALDEV)`.
+        // Re-stat the target entry without following symlinks.
         let entry_name = permit.entry.rel_path.file_name();
-        let cur = fstatat_realdev(parent_fd.as_fd(), entry_name).map_err(|e| {
-            if e.raw_os_error() == Some(ERRNO_ENOENT) {
+        let cur = fstatat_realdev(parent_fd.as_handle(), entry_name).map_err(|e| {
+            if e.is_not_found() {
                 BlockedReason::EntryVanished
             } else {
                 BlockedReason::IoFailed(e.to_string())
@@ -1351,13 +1403,16 @@ impl SafetyGate {
             require_unique,
             permit.reject_busy,
         )
-        .map_err(|e| match e.raw_os_error() {
-            Some(ERRNO_EBUSY) => BlockedReason::FileBusyOpenFd,
-            Some(ERRNO_ELOOP) | Some(ERRNO_ENOTCAPABLE) => {
+        .map_err(|e| {
+            if e.is_busy() {
+                BlockedReason::FileBusyOpenFd
+            } else if e.is_symlink_or_escape() {
                 BlockedReason::ToctouSymlinkOrEscape(e.to_string())
+            } else if e.is_not_found() {
+                BlockedReason::EntryVanished
+            } else {
+                BlockedReason::IoFailed(e.to_string())
             }
-            Some(ERRNO_ENOENT) => BlockedReason::EntryVanished,
-            _ => BlockedReason::IoFailed(e.to_string()),
         })?;
 
         Ok(vp.target_canonical)
@@ -1412,7 +1467,7 @@ impl SafetyGate {
         // Verify destination parent contains no symlinks and is local, writable, allowed FS, non-SSV,
         // non-dataless, free of protected root flags, and not a pinned protected subtree.
         let parent_fd = open_dir_nofollow_any(dest_parent)?;
-        let mnt = fstatfs_info(parent_fd.as_fd())?;
+        let mnt = fstatfs_info(parent_fd.as_handle())?;
         if !mnt.is_local || mnt.is_rdonly {
             return Err(SafetyError::RestoreBlocked(format!(
                 "restore destination mount is not local writable: {:?}",
@@ -1426,7 +1481,7 @@ impl SafetyGate {
                 fs_type: mnt.fs_type,
             });
         }
-        let pst = fstat_fd_realdev(parent_fd.as_fd())?;
+        let pst = fstat_fd_realdev(parent_fd.as_handle())?;
         if self.is_ssv_dev(pst.real_dev) {
             return Err(SafetyError::SealedSystemVolume {
                 path: original_dest.to_path_buf(),
@@ -1452,7 +1507,7 @@ impl SafetyGate {
             )));
         }
 
-        let parent_canon = CanonicalPath::from_open_fd(parent_fd.as_fd())?;
+        let parent_canon = CanonicalPath::from_open_fd(parent_fd.as_handle())?;
         let final_dest = parent_canon.join_single(dest_name)?;
         if has_signed_bundle_ancestor(final_dest.as_path()) {
             return Err(SafetyError::InsideSignedBundle {
@@ -1474,9 +1529,9 @@ impl SafetyGate {
             });
         }
 
-        // Perform atomic non-overwriting rename (`RENAME_EXCL`).
+        // Perform atomic non-overwriting rename.
         rename_excl(trashed_path, final_dest.as_path()).map_err(|e| {
-            if e.raw_os_error() == Some(ERRNO_EEXIST) {
+            if e.is_exists() {
                 SafetyError::RestoreTargetExists(final_dest.into_path_buf())
             } else {
                 SafetyError::Sys(e)
@@ -1547,12 +1602,10 @@ fn check_trash_ownership(
 }
 
 fn map_open_toctou_err(err: SysError) -> BlockedReason {
-    match err.raw_os_error() {
-        Some(ERRNO_ENOENT) => BlockedReason::EntryVanished,
-        Some(ERRNO_ELOOP) | Some(ERRNO_ENOTDIR) | Some(ERRNO_ENOTCAPABLE) => {
-            BlockedReason::ToctouSymlinkOrEscape(err.to_string())
-        }
-        _ => BlockedReason::ToctouSymlinkOrEscape(err.to_string()),
+    if err.is_not_found() {
+        BlockedReason::EntryVanished
+    } else {
+        BlockedReason::ToctouSymlinkOrEscape(err.to_string())
     }
 }
 
@@ -1569,34 +1622,51 @@ fn pin_existing_inodes(paths: &[PathBuf]) -> FxHashSet<(i32, u64)> {
 fn canonicalize_startup_dir(path: &Path) -> Result<PathBuf, SafetyError> {
     let normalized = normalize_var_symlink_prefix(path);
     if let Ok(fd) = open_dir_nofollow_any(&normalized) {
-        return Ok(fd_getpath(fd.as_fd())?);
+        return Ok(fd_getpath(fd.as_handle())?);
     }
-    // Fallback if a non-root parent symlink exists in a synthetic tempdir path (e.g. macOS `/var`).
     let canon = std::fs::canonicalize(path).map_err(|source| {
         SafetyError::Sys(SysError::Io {
             op: "canonicalize(startup_dir)",
             source,
         })
     })?;
+    #[cfg(windows)]
+    let canon = {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            canon
+        }
+    };
     let fd = open_dir_nofollow_any(&canon)?;
-    Ok(fd_getpath(fd.as_fd())?)
+    Ok(fd_getpath(fd.as_handle())?)
 }
 
 fn normalize_var_symlink_prefix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    for alias in ["/var", "/tmp", "/etc"] {
-        if s == alias {
-            return PathBuf::from(format!("/private{alias}"));
-        }
-        if let Some(rest) = s.strip_prefix(alias).and_then(|r| r.strip_prefix('/')) {
-            return PathBuf::from(format!("/private{alias}/{rest}"));
+    #[cfg(target_os = "macos")]
+    {
+        let s = path.to_string_lossy();
+        for alias in ["/var", "/tmp", "/etc"] {
+            if s == alias {
+                return PathBuf::from(format!("/private{alias}"));
+            }
+            if let Some(rest) = s.strip_prefix(alias).and_then(|r| r.strip_prefix('/')) {
+                return PathBuf::from(format!("/private{alias}/{rest}"));
+            }
         }
     }
     path.to_path_buf()
 }
 
+#[cfg(target_os = "macos")]
 fn query_getconf_dir(name: &str) -> Option<PathBuf> {
-    let out = Command::new("/usr/bin/getconf").arg(name).output().ok()?;
+    let out = std::process::Command::new("/usr/bin/getconf")
+        .arg(name)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1609,9 +1679,10 @@ fn query_getconf_dir(name: &str) -> Option<PathBuf> {
 }
 
 /// Incrementally append normalized components of `rel` onto an already-canonicalized
-/// `parent_key`, running macOS lexical alias collapsing only when `parent_key` is `/` or
+/// `parent_key`, running macOS lexical alias collapsing only on macOS when `parent_key` is `/` or
 /// beneath `/system/volumes/data`.
 fn append_canonical_rel(parent_key: &str, rel: &str) -> String {
+    #[cfg(target_os = "macos")]
     let needs_alias_check =
         parent_key == "/" || is_same_or_descendant(parent_key, "/system/volumes/data");
 
@@ -1624,11 +1695,11 @@ fn append_canonical_rel(parent_key: &str, rel: &str) -> String {
         append_normalized_component(seg, &mut key);
     }
 
+    #[cfg(target_os = "macos")]
     if needs_alias_check {
-        canonicalize_macos_lexical_aliases(&key)
-    } else {
-        key
+        return canonicalize_macos_lexical_aliases(&key);
     }
+    key
 }
 
 #[cfg(test)]
@@ -1636,6 +1707,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn canonical_join_single_matches_full_normalize_policy_key() {
         let cases: &[(&str, &str)] = &[
             ("/", "Users"),
