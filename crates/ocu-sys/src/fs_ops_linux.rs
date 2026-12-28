@@ -375,10 +375,10 @@ pub fn fstatfs_info(fd: DirHandleRef<'_>) -> Result<MountInfo, SysError> {
     }
     let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is valid and `svfs` is writable.
-    let is_rdonly = if unsafe { libc::fstatvfs(fd.as_raw_fd(), &mut svfs) } == 0 {
-        (svfs.f_flag & libc::ST_RDONLY) != 0
+    let (mnt_flags, is_rdonly) = if unsafe { libc::fstatvfs(fd.as_raw_fd(), &mut svfs) } == 0 {
+        (svfs.f_flag as u32, (svfs.f_flag & libc::ST_RDONLY) != 0)
     } else {
-        false
+        (0, false)
     };
 
     let (fs_type, is_local) = classify_linux_fs(sfs.f_type as i64);
@@ -389,7 +389,7 @@ pub fn fstatfs_info(fd: DirHandleRef<'_>) -> Result<MountInfo, SysError> {
 
     Ok(MountInfo {
         fs_type: fs_type.to_string(),
-        mnt_flags: sfs.f_flags as u32,
+        mnt_flags,
         is_local,
         is_rdonly,
         bavail_bytes,

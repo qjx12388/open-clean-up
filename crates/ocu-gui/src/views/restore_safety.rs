@@ -5,8 +5,10 @@ use crate::state::{display_path, format_bytes, format_timestamp};
 use crate::theme::{
     self, ACCENT_BLUE, BG_CARD_HOVER, BG_CARD_SELECTED, BG_INPUT, BORDER_SUBTLE, ButtonVariant,
     GRAD_RESTORE_SAFETY, GRAD_SPACE_LENS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TIER_MOD,
-    TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT, TIER_SAFE, TIER_SAFE_SOFT, c, ca,
+    TIER_SAFE, TIER_SAFE_SOFT, c, ca,
 };
+#[cfg(target_os = "macos")]
+use crate::theme::{TIER_MOD_SOFT, TIER_RISKY, TIER_RISKY_SOFT};
 use gpui::{Context, div, prelude::*, px};
 
 pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElement {

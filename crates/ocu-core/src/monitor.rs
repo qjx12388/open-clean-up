@@ -16,9 +16,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1924,6 +1928,7 @@ pub fn run_monitor(
 
     // 3. Stream recent platform error/fault logs (optional).
     let mut unified_log_events_scanned = 0u64;
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut log_counts_by_pid: FxHashMap<i32, (u64, u64)> = FxHashMap::default();
     if config.include_unified_log {
         #[cfg(target_os = "macos")]

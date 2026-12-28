@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
-    size,
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
+#[cfg(target_os = "macos")]
+use gpui::point;
 use ocu_core::config::{AppConfig, config_path};
 use ocu_core::executor::ExecutionMode;
 use ocu_gui::app::{

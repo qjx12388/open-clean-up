@@ -16,8 +16,11 @@ use ocu_sys::fs_ops::{current_uid, fd_getpath, file_getpath, fstat_file_realdev,
 use ocu_sys::fs_ops::{fstatfs_info, lstat_realdev, open_dir_nofollow_any, p_core_count};
 #[cfg(target_os = "macos")]
 use ocu_sys::fs_ops::fstat_fd_realdev;
+#[cfg(unix)]
 use ocu_sys::iopolicy::raise_nofile_limit;
-use ocu_sys::snapshots::{list_apfs_local_snapshots, probe_full_disk_access};
+#[cfg(unix)]
+use ocu_sys::snapshots::list_apfs_local_snapshots;
+use ocu_sys::snapshots::probe_full_disk_access;
 use ocu_sys::trash::volume_available_important_bytes;
 #[cfg(target_os = "macos")]
 use rustc_hash::FxHashMap;

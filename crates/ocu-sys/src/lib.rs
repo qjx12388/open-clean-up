@@ -261,7 +261,6 @@ impl MacOsCaps {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::bulk::{BulkAttrBuffer, ObjType, read_dir_bulk};
     use crate::fs_ops::{
         fchmodat_user_write, fstatat_realdev, open_dir_nofollow_any, openat_dir_beneath,
@@ -341,6 +340,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod macos_tests {
         use super::*;
+        use crate::MacOsCaps;
         use crate::bulk::getattrlistat_private_size;
         use crate::constants;
         use crate::fs_ops::{

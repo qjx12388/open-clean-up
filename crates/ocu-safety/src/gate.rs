@@ -440,7 +440,7 @@ impl CanonicalPath {
         self.path
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn from_test_path(path: PathBuf) -> Self {
         let policy_key = normalize_policy_key(&path);
         Self { path, policy_key }

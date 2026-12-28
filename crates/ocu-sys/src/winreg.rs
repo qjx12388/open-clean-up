@@ -315,8 +315,10 @@ pub fn list_run_entries() -> Vec<RunKeyEntry> {
             let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             let u16_count = (data_len as usize) / 2;
             let u16_slice: Vec<u16> = data_buf[..u16_count * 2]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .collect();
             let command = from_wide_slice(&u16_slice).trim().to_string();
             if name.is_empty() || command.is_empty() {

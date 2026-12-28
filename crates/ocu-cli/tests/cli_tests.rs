@@ -3,6 +3,7 @@
 use clap::Parser;
 use ocu_cli::cli::{Cli, Command, parse_duration_days, parse_duration_secs, parse_human_size};
 use ocu_cli::tui::state::{AppState, InitialTab};
+#[cfg(target_os = "macos")]
 use ocu_core::audit::{AuditLog, AuditRecord};
 use ocu_core::config::AppConfig;
 use ocu_core::dupes::{DuplicateFile, DuplicateGroup, DuplicateReport};
