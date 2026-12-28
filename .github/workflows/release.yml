@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0); defaults to Cargo.toml workspace version"
+        description: "Release tag (e.g. v0.3.0); defaults to Cargo.toml workspace version"
         required: false
         type: string
 
@@ -19,9 +19,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build & Publish macOS Release
+  build-macos:
+    name: Build macOS (arm64 + x86_64 + Universal)
     runs-on: macos-15-intel
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,6 +41,7 @@ jobs:
           key: macos-intel-release-universal
 
       - name: Resolve and validate release tag against Cargo.toml
+        id: meta
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -74,7 +78,8 @@ jobs:
             exit 1
           fi
 
-          echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
+          echo "release_tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
           echo "VERSION=$TAG_VERSION" >> "$GITHUB_ENV"
           echo "Validated release tag=$RAW_TAG version=$TAG_VERSION"
 
@@ -83,28 +88,22 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace -- --nocapture
 
-      - name: Build aarch64-apple-darwin release binary
+      - name: Build aarch64-apple-darwin release binaries
         run: cargo build --release --target aarch64-apple-darwin
 
-      - name: Build x86_64-apple-darwin release binary
+      - name: Build x86_64-apple-darwin release binaries
         run: cargo build --release --target x86_64-apple-darwin
 
-      - name: Assemble and verify universal binaries
+      - name: Assemble and package macOS archives
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/universal
+          mkdir -p dist/universal dist/artifacts
           lipo -create \
             target/aarch64-apple-darwin/release/open-clean-up \
             target/x86_64-apple-darwin/release/open-clean-up \
             -output dist/universal/open-clean-up
           chmod +x dist/universal/open-clean-up
-          lipo -info dist/universal/open-clean-up
-          if [ "$(uname -m)" = "arm64" ]; then
-            ./target/aarch64-apple-darwin/release/open-clean-up --version
-          else
-            ./target/x86_64-apple-darwin/release/open-clean-up --version
-          fi
           ./dist/universal/open-clean-up --version
 
           lipo -create \
@@ -112,17 +111,12 @@ jobs:
             target/x86_64-apple-darwin/release/open-clean-up-gui \
             -output dist/universal/open-clean-up-gui
           chmod +x dist/universal/open-clean-up-gui
-          lipo -info dist/universal/open-clean-up-gui
 
-      - name: Package CLI tarballs, macOS .app bundles, and SHA256SUMS
-        shell: bash
-        run: |
-          set -euo pipefail
           stage_and_pack() {
             local arch="$1"
             local bin_path="$2"
             local stage="dist/stage-${arch}"
-            local archive="dist/open-clean-up-${VERSION}-${arch}.tar.gz"
+            local archive="dist/artifacts/open-clean-up-${VERSION}-${arch}.tar.gz"
             rm -rf "$stage"
             mkdir -p "$stage"
             cp "$bin_path" "$stage/open-clean-up"
@@ -139,7 +133,7 @@ jobs:
             local arch="$1"
             local bin_path="$2"
             local stage="dist/app-stage-${arch}"
-            local archive="dist/Open-Clean-Up-${VERSION}-${arch}.app.zip"
+            local archive="dist/artifacts/Open-Clean-Up-${VERSION}-${arch}.app.zip"
             rm -rf "$stage"
             mkdir -p "$stage"
             OCU_SKIP_BUILD=1 BIN_SRC="$(pwd)/$bin_path" ./scripts/package-app.sh "$stage"
@@ -157,77 +151,190 @@ jobs:
           stage_and_pack_app "x86_64-apple-darwin" "target/x86_64-apple-darwin/release/open-clean-up-gui"
           stage_and_pack_app "universal-apple-darwin" "dist/universal/open-clean-up-gui"
 
-          (
-            cd dist
-            shasum -a 256 open-clean-up-*.tar.gz Open-Clean-Up-*.app.zip > SHA256SUMS.txt
-            cat SHA256SUMS.txt
-          )
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/artifacts/*
 
-      - name: Publish GitHub Release
+  build-linux:
+    name: Build Linux (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GPUI Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libvulkan-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-linux-release
+
+      - name: Lint and test workspace
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace -- --nocapture
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package Linux archives
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          cat > dist/release-notes.md <<EOF
-          ## Prebuilt macOS Downloads (\`${VERSION}\`)
+          VERSION="$(python3 -c '
+          import re
+          text = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", text)
+          assert m
+          print(m.group(1))
+          ')"
+          mkdir -p dist/artifacts dist/stage-cli dist/stage-gui
+          cp target/release/open-clean-up dist/stage-cli/open-clean-up
+          chmod +x dist/stage-cli/open-clean-up
+          cp README.md dist/stage-cli/README.md
+          tar -czf "dist/artifacts/open-clean-up-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C dist/stage-cli open-clean-up README.md
 
-          ### Desktop App (\`Open Clean Up.app\`)
+          cp target/release/open-clean-up-gui dist/stage-gui/open-clean-up-gui
+          chmod +x dist/stage-gui/open-clean-up-gui
+          cp README.md dist/stage-gui/README.md
+          tar -czf "dist/artifacts/open-clean-up-gui-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C dist/stage-gui open-clean-up-gui README.md
 
-          | Target | Archive |
-          |---|---|
-          | Apple Silicon (M1–M4) | \`Open-Clean-Up-${VERSION}-aarch64-apple-darwin.app.zip\` |
-          | Intel Mac | \`Open-Clean-Up-${VERSION}-x86_64-apple-darwin.app.zip\` |
-          | Universal (arm64 + x86_64) | \`Open-Clean-Up-${VERSION}-universal-apple-darwin.app.zip\` |
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/artifacts/*
 
-          \`\`\`bash
-          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Open-Clean-Up-${VERSION}-universal-apple-darwin.app.zip"
-          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS.txt"
-          shasum -a 256 -c --ignore-missing SHA256SUMS.txt
-          ditto -x -k "Open-Clean-Up-${VERSION}-universal-apple-darwin.app.zip" /Applications
-          open -a "/Applications/Open Clean Up.app"
-          \`\`\`
+  build-windows:
+    name: Build Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-          ### CLI / TUI Binary (\`open-clean-up\`)
+      - name: Locate fxc.exe for GPUI release shader compilation
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) {
+            Write-Error "Could not locate fxc.exe under Windows Kits"
+            exit 1
+          }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          | Target | Archive |
-          |---|---|
-          | Apple Silicon (M1–M4) | \`open-clean-up-${VERSION}-aarch64-apple-darwin.tar.gz\` |
-          | Intel Mac | \`open-clean-up-${VERSION}-x86_64-apple-darwin.tar.gz\` |
-          | Universal (arm64 + x86_64) | \`open-clean-up-${VERSION}-universal-apple-darwin.tar.gz\` |
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-          \`\`\`bash
-          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/open-clean-up-${VERSION}-universal-apple-darwin.tar.gz"
-          curl -fSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SHA256SUMS.txt"
-          shasum -a 256 -c --ignore-missing SHA256SUMS.txt
-          tar -xzf "open-clean-up-${VERSION}-universal-apple-darwin.tar.gz"
-          sudo install -m 0755 open-clean-up /usr/local/bin/open-clean-up
-          open-clean-up --version
-          \`\`\`
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc-release
+
+      - name: Lint and test workspace
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace -- --nocapture
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package Windows archives
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw Cargo.toml
+          if ($content -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1]
+          } else {
+            throw "Could not parse workspace version from Cargo.toml"
+          }
+          New-Item -ItemType Directory -Force -Path dist/artifacts, dist/stage-cli, dist/stage-gui | Out-Null
+          Copy-Item target/release/open-clean-up.exe dist/stage-cli/open-clean-up.exe
+          Copy-Item README.md dist/stage-cli/README.md
+          Compress-Archive -Path dist/stage-cli/* -DestinationPath "dist/artifacts/open-clean-up-$ver-x86_64-pc-windows-msvc.zip" -Force
+
+          Copy-Item target/release/open-clean-up-gui.exe dist/stage-gui/open-clean-up-gui.exe
+          Copy-Item README.md dist/stage-gui/README.md
+          Compress-Archive -Path dist/stage-gui/* -DestinationPath "dist/artifacts/open-clean-up-gui-$ver-x86_64-pc-windows-msvc.zip" -Force
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/artifacts/*
+
+  publish-release:
+    name: Publish Cross-Platform GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-macos, build-linux, build-windows]
+    env:
+      RELEASE_TAG: ${{ needs.build-macos.outputs.release_tag }}
+      VERSION: ${{ needs.build-macos.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/all
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cat > /tmp/release-notes.md <<EOF
+          ## Prebuilt Downloads (\`${VERSION}\`)
+
+          ### macOS
+          - Desktop App: \`Open-Clean-Up-${VERSION}-{aarch64,x86_64,universal}-apple-darwin.app.zip\`
+          - CLI / TUI: \`open-clean-up-${VERSION}-{aarch64,x86_64,universal}-apple-darwin.tar.gz\`
+
+          ### Linux (x86_64)
+          - Desktop App: \`open-clean-up-gui-${VERSION}-x86_64-unknown-linux-gnu.tar.gz\`
+          - CLI / TUI: \`open-clean-up-${VERSION}-x86_64-unknown-linux-gnu.tar.gz\`
+
+          ### Windows (x86_64)
+          - Desktop App: \`open-clean-up-gui-${VERSION}-x86_64-pc-windows-msvc.zip\`
+          - CLI / TUI: \`open-clean-up-${VERSION}-x86_64-pc-windows-msvc.zip\`
           EOF
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" \
-              dist/open-clean-up-*.tar.gz \
-              dist/Open-Clean-Up-*.app.zip \
-              dist/SHA256SUMS.txt \
-              --clobber
+            gh release upload "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS.txt --clobber
           elif [ "$EVENT_NAME" = "push" ]; then
-            gh release create "$RELEASE_TAG" \
-              dist/open-clean-up-*.tar.gz \
-              dist/Open-Clean-Up-*.app.zip \
-              dist/SHA256SUMS.txt \
+            gh release create "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS.txt \
               --verify-tag \
               --title "open-clean-up ${RELEASE_TAG}" \
-              --notes-file dist/release-notes.md \
+              --notes-file /tmp/release-notes.md \
               --generate-notes
           else
-            gh release create "$RELEASE_TAG" \
-              dist/open-clean-up-*.tar.gz \
-              dist/Open-Clean-Up-*.app.zip \
-              dist/SHA256SUMS.txt \
+            gh release create "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS.txt \
               --title "open-clean-up ${RELEASE_TAG}" \
-              --notes-file dist/release-notes.md \
+              --notes-file /tmp/release-notes.md \
               --generate-notes
           fi
