@@ -223,7 +223,7 @@ pub(crate) fn find_app_footprint_windows(
             if WIN_ORPHAN_SKIP_NAMES.contains(&norm.as_str()) {
                 return;
             }
-            if keys.iter().any(|k| norm == *k)
+            if keys.contains(&norm)
                 && let Ok(rel) = RelativeNoDotDot::single(e.name)
             {
                 matched.push(ScanEntry::from_bulk(

@@ -304,7 +304,7 @@ pub(crate) fn find_app_footprint_linux(
             if norm.starts_with('.') || norm == "open-clean-up" {
                 return;
             }
-            if keys.iter().any(|k| norm == *k)
+            if keys.contains(&norm)
                 && let Ok(rel) = RelativeNoDotDot::single(e.name)
             {
                 matched.push(ScanEntry::from_bulk(

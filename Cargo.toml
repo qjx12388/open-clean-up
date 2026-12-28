@@ -19,7 +19,8 @@ ocu-sys = { path = "crates/ocu-sys" }
 ocu-safety = { path = "crates/ocu-safety" }
 ocu-core = { path = "crates/ocu-core" }
 
-libc = "0.2"
+# shortcut: <0.2.190 keeps libc::ENOATTR on Linux for gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3; lift when upgrading to gpui >=0.3
+libc = ">=0.2.150, <0.2.190"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",

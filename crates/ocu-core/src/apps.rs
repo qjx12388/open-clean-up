@@ -333,23 +333,23 @@ pub fn index_installed_apps_in_dirs_with_options(
 ) -> Result<Vec<InstalledApp>, CoreError> {
     #[cfg(target_os = "linux")]
     {
-        return crate::apps_linux::index_installed_apps_in_dirs_linux(
+        crate::apps_linux::index_installed_apps_in_dirs_linux(
             app_dirs,
             roots,
             procs,
             measure_sizes,
             cancel,
-        );
+        )
     }
     #[cfg(windows)]
     {
         let _ = app_dirs;
-        return crate::apps_windows::index_installed_apps_windows(
+        crate::apps_windows::index_installed_apps_windows(
             roots,
             procs,
             measure_sizes,
             cancel,
-        );
+        )
     }
     #[cfg(target_os = "macos")]
     {
@@ -1016,14 +1016,14 @@ pub fn find_app_footprint(
     #[cfg(target_os = "linux")]
     {
         let _ = all_apps;
-        return crate::apps_linux::find_app_footprint_linux(app, roots, gate, reset_only, cancel);
+        crate::apps_linux::find_app_footprint_linux(app, roots, gate, reset_only, cancel)
     }
     #[cfg(windows)]
     {
         let _ = all_apps;
-        return crate::apps_windows::find_app_footprint_windows(
+        crate::apps_windows::find_app_footprint_windows(
             app, roots, gate, reset_only, cancel,
-        );
+        )
     }
     #[cfg(target_os = "macos")]
     {
@@ -1613,11 +1613,11 @@ pub fn find_orphans(
 ) -> Result<Vec<OrphanEntry>, CoreError> {
     #[cfg(target_os = "linux")]
     {
-        return crate::apps_linux::find_orphans_linux(all_apps, roots, gate, procs, cancel);
+        crate::apps_linux::find_orphans_linux(all_apps, roots, gate, procs, cancel)
     }
     #[cfg(windows)]
     {
-        return crate::apps_windows::find_orphans_windows(all_apps, roots, gate, procs, cancel);
+        crate::apps_windows::find_orphans_windows(all_apps, roots, gate, procs, cancel)
     }
     #[cfg(target_os = "macos")]
     {
