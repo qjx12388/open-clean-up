@@ -75,13 +75,15 @@ pub fn config_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg).join("open-clean-up").join("config.toml"));
     }
-    let home = std::env::var_os("HOME")?;
-    if home.is_empty() {
-        return None;
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return Some(PathBuf::from(appdata).join("open-clean-up").join("config.toml"));
     }
+    let home = ocu_sys::fs_ops::user_home_dir()?;
     Some(
-        PathBuf::from(home)
-            .join(".config")
+        home.join(".config")
             .join("open-clean-up")
             .join("config.toml"),
     )
@@ -89,10 +91,27 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// Default directory for the append-only deletion audit & restore JSONL journals.
 pub fn default_audit_dir(home: &Path) -> PathBuf {
-    home.join("Library")
-        .join("Application Support")
-        .join("open-clean-up")
-        .join("audit")
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("open-clean-up")
+            .join("audit")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        home.join(".local")
+            .join("state")
+            .join("open-clean-up")
+            .join("audit")
+    }
+    #[cfg(windows)]
+    {
+        home.join("AppData")
+            .join("Local")
+            .join("open-clean-up")
+            .join("audit")
+    }
 }
 
 /// Expand a leading `~` or `~/...` against `home`.
@@ -135,7 +154,7 @@ impl AppConfig {
     /// Parse configuration directly from a TOML string and expand leading `~` paths.
     pub fn parse_str(raw: &str) -> Result<Self, CoreError> {
         let mut cfg: Self = toml::from_str(raw)?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = ocu_sys::fs_ops::user_home_dir();
         cfg.normalize_paths(home.as_deref());
         Ok(cfg)
     }

@@ -7,21 +7,29 @@
 
 use crate::CoreError;
 use crate::config::{AppConfig, config_path};
-use ocu_safety::{BlockedReason, PolicyRoots, RelativeNoDotDot};
+#[cfg(target_os = "macos")]
+use ocu_safety::RelativeNoDotDot;
+use ocu_safety::{BlockedReason, PolicyRoots};
 use ocu_sys::MacOsCaps;
-use ocu_sys::fs_ops::{
-    current_uid, fd_getpath, fstat_fd_realdev, fstatfs_info, lstat_realdev,
-    open_dir_nofollow_any, openat_file_nocache_nofollow, p_core_count,
-};
+#[cfg(target_os = "macos")]
+use ocu_sys::fs_ops::{current_uid, fd_getpath, file_getpath, fstat_file_realdev, openat_file_nocache_nofollow};
+use ocu_sys::fs_ops::{fstatfs_info, lstat_realdev, open_dir_nofollow_any, p_core_count};
+#[cfg(target_os = "macos")]
+use ocu_sys::fs_ops::fstat_fd_realdev;
 use ocu_sys::iopolicy::raise_nofile_limit;
 use ocu_sys::snapshots::{list_apfs_local_snapshots, probe_full_disk_access};
 use ocu_sys::trash::volume_available_important_bytes;
+#[cfg(target_os = "macos")]
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use std::ffi::OsStr;
+#[cfg(target_os = "macos")]
 use std::io::{BufReader, Read};
-use std::os::fd::AsFd;
-use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::process::Command;
 
 /// Serializable view of [`ocu_sys::MacOsCaps`] for CLI/JSON `doctor` diagnostics.
@@ -50,9 +58,15 @@ impl From<&MacOsCaps> for MacOsCapsReport {
     }
 }
 
-/// Strictly read-only diagnostic snapshot of the local macOS host environment.
+fn default_platform() -> String {
+    std::env::consts::OS.to_string()
+}
+
+/// Strictly read-only diagnostic snapshot of the local host environment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub macos_version: String,
     pub arch: String,
     pub sip_enabled: Option<bool>,
@@ -74,32 +88,57 @@ pub struct DoctorReport {
 
 /// Run a strictly read-only environment & safety diagnostic (`doctor`) with zero TCC prompts.
 pub fn run_doctor(roots: &PolicyRoots, config: &AppConfig) -> DoctorReport {
-    let macos_version = query_macos_version();
+    let platform = default_platform();
+    let macos_version = query_os_version();
     let arch = std::env::consts::ARCH.to_string();
     let sip_enabled = query_sip_enabled();
     let fda_granted = probe_full_disk_access();
     // Passing target = 0 queries `getrlimit(RLIMIT_NOFILE)` without mutating limits.
+    #[cfg(unix)]
     let nofile_limit = raise_nofile_limit(0).ok();
+    #[cfg(windows)]
+    let nofile_limit = None;
     let p_cores = p_core_count();
     let caps = MacOsCapsReport::from(MacOsCaps::detect());
 
-    let ssv_real_dev = roots
-        .ssv_real_dev()
-        .or_else(|| lstat_realdev(Path::new("/")).ok().map(|st| st.real_dev));
-    let data_real_dev = lstat_realdev(Path::new("/System/Volumes/Data"))
-        .ok()
-        .map(|st| st.real_dev);
-
-    let local_snapshots =
-        list_apfs_local_snapshots(Path::new("/System/Volumes/Data")).unwrap_or_default();
-
-    let (strict_free_bytes, total_disk_bytes) =
-        open_dir_nofollow_any(Path::new("/System/Volumes/Data"))
+    #[cfg(target_os = "macos")]
+    let (ssv_real_dev, data_real_dev, local_snapshots, disk_probe_path) = (
+        roots
+            .ssv_real_dev()
+            .or_else(|| lstat_realdev(Path::new("/")).ok().map(|st| st.real_dev)),
+        lstat_realdev(Path::new("/System/Volumes/Data"))
             .ok()
-            .and_then(|fd| fstatfs_info(fd.as_fd()).ok())
-            .map_or((None, None), |m| (Some(m.bavail_bytes), Some(m.total_bytes)));
+            .map(|st| st.real_dev),
+        list_apfs_local_snapshots(Path::new("/System/Volumes/Data")).unwrap_or_default(),
+        PathBuf::from("/System/Volumes/Data"),
+    );
+    #[cfg(target_os = "linux")]
+    let (ssv_real_dev, data_real_dev, local_snapshots, disk_probe_path) = (
+        None,
+        lstat_realdev(Path::new("/")).ok().map(|st| st.real_dev),
+        list_apfs_local_snapshots(Path::new("/")).unwrap_or_default(),
+        PathBuf::from("/"),
+    );
+    #[cfg(windows)]
+    let (ssv_real_dev, data_real_dev, local_snapshots, disk_probe_path) = {
+        let drive = std::env::var_os("SystemDrive")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(format!(r"{}\", d.to_string_lossy())))
+            .unwrap_or_else(|| PathBuf::from(r"C:\"));
+        let dev = lstat_realdev(&drive).ok().map(|st| st.real_dev);
+        (None, dev, Vec::new(), drive)
+    };
 
+    let (strict_free_bytes, total_disk_bytes) = open_dir_nofollow_any(&disk_probe_path)
+        .ok()
+        .and_then(|fd| fstatfs_info(fd.as_handle()).ok())
+        .map_or((None, None), |m| (Some(m.bavail_bytes), Some(m.total_bytes)));
+
+    #[cfg(target_os = "macos")]
     let important_available_bytes = volume_available_important_bytes(Path::new("/")).ok();
+    #[cfg(not(target_os = "macos"))]
+    let important_available_bytes =
+        volume_available_important_bytes(&disk_probe_path).ok().or(strict_free_bytes);
 
     let cfg_path = config_path();
     let (config_ok, config_error) = match &cfg_path {
@@ -113,6 +152,7 @@ pub fn run_doctor(roots: &PolicyRoots, config: &AppConfig) -> DoctorReport {
     let audit_dir = config.resolved_audit_dir(roots.home());
 
     DoctorReport {
+        platform,
         macos_version,
         arch,
         sip_enabled,
@@ -133,19 +173,38 @@ pub fn run_doctor(roots: &PolicyRoots, config: &AppConfig) -> DoctorReport {
     }
 }
 
-/// Real, modern macOS troubleshooting & maintenance actions (no legacy myths).
+/// Real, modern troubleshooting & maintenance actions (no legacy myths).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum MaintenanceAction {
-    /// Thin local APFS Time Machine snapshots on `/` using `tmutil thinlocalsnapshots`.
+    /// Thin local APFS Time Machine snapshots on `/` using `tmutil thinlocalsnapshots` (macOS only).
     ThinSnapshots { bytes: u64, urgency: u8 },
-    /// Flush macOS DNS resolver cache (`dscacheutil -flushcache` + `killall -HUP mDNSResponder`).
+    /// Flush OS DNS resolver cache.
     FlushDns,
-    /// Reset QuickLook thumbnail/preview generator cache (`qlmanage -r cache`).
+    /// Reset QuickLook thumbnail/preview generator cache (`qlmanage -r cache`, macOS only).
     ResetQuickLook,
 }
 
 impl MaintenanceAction {
+    /// Return the maintenance actions supported on the current operating system.
+    pub fn available_for_platform() -> &'static [MaintenanceAction] {
+        #[cfg(target_os = "macos")]
+        {
+            &[
+                Self::ThinSnapshots {
+                    bytes: 10 * 1024 * 1024 * 1024,
+                    urgency: 2,
+                },
+                Self::FlushDns,
+                Self::ResetQuickLook,
+            ]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &[Self::FlushDns]
+        }
+    }
+
     /// Return the exact human-readable command line that will be executed when `apply == true`.
     pub fn preview_command(&self) -> String {
         match *self {
@@ -154,8 +213,19 @@ impl MaintenanceAction {
                 format!("sudo /usr/bin/tmutil thinlocalsnapshots / {bytes} {urg}")
             }
             Self::FlushDns => {
-                "/usr/bin/dscacheutil -flushcache && sudo /usr/bin/killall -HUP mDNSResponder"
-                    .to_string()
+                #[cfg(target_os = "macos")]
+                {
+                    "/usr/bin/dscacheutil -flushcache && sudo /usr/bin/killall -HUP mDNSResponder"
+                        .to_string()
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    "resolvectl flush-caches".to_string()
+                }
+                #[cfg(windows)]
+                {
+                    "ipconfig /flushdns".to_string()
+                }
             }
             Self::ResetQuickLook => "/usr/bin/qlmanage -r cache".to_string(),
         }
@@ -163,7 +233,14 @@ impl MaintenanceAction {
 
     /// Return `true` if applying this maintenance action typically requires elevated privileges.
     pub fn requires_root(&self) -> bool {
-        matches!(self, Self::ThinSnapshots { .. } | Self::FlushDns)
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Self::ThinSnapshots { .. } | Self::FlushDns)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     /// Short explanation of what the maintenance action does.
@@ -173,7 +250,18 @@ impl MaintenanceAction {
                 "Request APFS/Time Machine to thin local snapshots so purgeable space is reclaimed."
             }
             Self::FlushDns => {
-                "Flush macOS DNS cache and signal mDNSResponder to reload resolver state."
+                #[cfg(target_os = "macos")]
+                {
+                    "Flush macOS DNS cache and signal mDNSResponder to reload resolver state."
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    "Flush the systemd-resolved DNS cache via resolvectl."
+                }
+                #[cfg(windows)]
+                {
+                    "Flush the Windows DNS resolver cache via ipconfig /flushdns."
+                }
             }
             Self::ResetQuickLook => {
                 "Reset the user QuickLook thumbnail and preview cache via qlmanage."
@@ -214,110 +302,191 @@ pub fn run_maintenance(
 
     match action {
         MaintenanceAction::ThinSnapshots { bytes, urgency } => {
-            let urg = urgency.clamp(1, 4);
-            let out = Command::new("/usr/bin/tmutil")
-                .arg("thinlocalsnapshots")
-                .arg("/")
-                .arg(bytes.to_string())
-                .arg(urg.to_string())
-                .output()
-                .map_err(|e| CoreError::Command(format!("failed to spawn tmutil: {e}")))?;
-            Ok(MaintenanceResult {
-                action,
-                applied: true,
-                command,
-                success: out.status.success(),
-                stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            })
+            #[cfg(target_os = "macos")]
+            {
+                let urg = urgency.clamp(1, 4);
+                let out = Command::new("/usr/bin/tmutil")
+                    .arg("thinlocalsnapshots")
+                    .arg("/")
+                    .arg(bytes.to_string())
+                    .arg(urg.to_string())
+                    .output()
+                    .map_err(|e| CoreError::Command(format!("failed to spawn tmutil: {e}")))?;
+                Ok(MaintenanceResult {
+                    action,
+                    applied: true,
+                    command,
+                    success: out.status.success(),
+                    stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (bytes, urgency);
+                Err(CoreError::Command(
+                    "thinlocalsnapshots is not supported on this platform".to_string(),
+                ))
+            }
         }
         MaintenanceAction::FlushDns => {
-            let out1 = Command::new("/usr/bin/dscacheutil")
-                .arg("-flushcache")
-                .output()
-                .map_err(|e| CoreError::Command(format!("failed to spawn dscacheutil: {e}")))?;
-            let out2 = Command::new("/usr/bin/killall")
-                .arg("-HUP")
-                .arg("mDNSResponder")
-                .output()
-                .map_err(|e| CoreError::Command(format!("failed to spawn killall: {e}")))?;
+            #[cfg(target_os = "macos")]
+            {
+                let out1 = Command::new("/usr/bin/dscacheutil")
+                    .arg("-flushcache")
+                    .output()
+                    .map_err(|e| CoreError::Command(format!("failed to spawn dscacheutil: {e}")))?;
+                let out2 = Command::new("/usr/bin/killall")
+                    .arg("-HUP")
+                    .arg("mDNSResponder")
+                    .output()
+                    .map_err(|e| CoreError::Command(format!("failed to spawn killall: {e}")))?;
 
-            let stdout = join_non_empty(
-                String::from_utf8_lossy(&out1.stdout).trim(),
-                String::from_utf8_lossy(&out2.stdout).trim(),
-            );
-            let stderr = join_non_empty(
-                String::from_utf8_lossy(&out1.stderr).trim(),
-                String::from_utf8_lossy(&out2.stderr).trim(),
-            );
-            Ok(MaintenanceResult {
-                action,
-                applied: true,
-                command,
-                success: out1.status.success() && out2.status.success(),
-                stdout,
-                stderr,
-            })
+                let stdout = join_non_empty(
+                    String::from_utf8_lossy(&out1.stdout).trim(),
+                    String::from_utf8_lossy(&out2.stdout).trim(),
+                );
+                let stderr = join_non_empty(
+                    String::from_utf8_lossy(&out1.stderr).trim(),
+                    String::from_utf8_lossy(&out2.stderr).trim(),
+                );
+                Ok(MaintenanceResult {
+                    action,
+                    applied: true,
+                    command,
+                    success: out1.status.success() && out2.status.success(),
+                    stdout,
+                    stderr,
+                })
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let out = Command::new("resolvectl")
+                    .arg("flush-caches")
+                    .output()
+                    .map_err(|e| CoreError::Command(format!("failed to spawn resolvectl: {e}")))?;
+                Ok(MaintenanceResult {
+                    action,
+                    applied: true,
+                    command,
+                    success: out.status.success(),
+                    stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                })
+            }
+            #[cfg(windows)]
+            {
+                let out = Command::new("ipconfig")
+                    .arg("/flushdns")
+                    .output()
+                    .map_err(|e| CoreError::Command(format!("failed to spawn ipconfig: {e}")))?;
+                Ok(MaintenanceResult {
+                    action,
+                    applied: true,
+                    command,
+                    success: out.status.success(),
+                    stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                })
+            }
         }
         MaintenanceAction::ResetQuickLook => {
-            let out = Command::new("/usr/bin/qlmanage")
-                .arg("-r")
-                .arg("cache")
-                .output()
-                .map_err(|e| CoreError::Command(format!("failed to spawn qlmanage: {e}")))?;
-            Ok(MaintenanceResult {
-                action,
-                applied: true,
-                command,
-                success: out.status.success(),
-                stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            })
+            #[cfg(target_os = "macos")]
+            {
+                let out = Command::new("/usr/bin/qlmanage")
+                    .arg("-r")
+                    .arg("cache")
+                    .output()
+                    .map_err(|e| CoreError::Command(format!("failed to spawn qlmanage: {e}")))?;
+                Ok(MaintenanceResult {
+                    action,
+                    applied: true,
+                    command,
+                    success: out.status.success(),
+                    stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(CoreError::Command(
+                    "ResetQuickLook is not supported on this platform".to_string(),
+                ))
+            }
         }
     }
 }
 
-fn query_macos_version() -> String {
-    let ver = Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+fn query_os_version() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let ver = Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
 
-    let build = Command::new("/usr/bin/sw_vers")
-        .arg("-buildVersion")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        let build = Command::new("/usr/bin/sw_vers")
+            .arg("-buildVersion")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
 
-    match (ver, build) {
-        (Some(v), Some(b)) => format!("{v} ({b})"),
-        (Some(v), None) => v,
-        _ => "unknown".to_string(),
+        match (ver, build) {
+            (Some(v), Some(b)) => format!("{v} ({b})"),
+            (Some(v), None) => v,
+            _ => "unknown".to_string(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/etc/os-release") {
+            for line in content.lines() {
+                if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                    let clean = val.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+        "Linux".to_string()
+    }
+    #[cfg(windows)]
+    {
+        ocu_sys::winreg::query_windows_version()
     }
 }
 
 fn query_sip_enabled() -> Option<bool> {
-    let out = Command::new("/usr/bin/csrutil").arg("status").output().ok()?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-    .to_ascii_lowercase();
-    if combined.contains("enabled") {
-        Some(true)
-    } else if combined.contains("disabled") {
-        Some(false)
-    } else {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/bin/csrutil").arg("status").output().ok()?;
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .to_ascii_lowercase();
+        if combined.contains("enabled") {
+            Some(true)
+        } else if combined.contains("disabled") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         None
     }
 }
 
+#[cfg(target_os = "macos")]
 fn join_non_empty(a: &str, b: &str) -> String {
     match (a.is_empty(), b.is_empty()) {
         (true, true) => String::new(),
@@ -332,6 +501,7 @@ fn join_non_empty(a: &str, b: &str) -> String {
 // =============================================================================
 
 /// Maximum LaunchAgent `.plist` size read into memory (1 MiB) to prevent unbounded allocation.
+#[cfg(target_os = "macos")]
 const MAX_LAUNCH_AGENT_PLIST_BYTES: u64 = 1_048_576;
 
 /// Scope of a discovered macOS LaunchAgent `.plist`.
@@ -360,6 +530,7 @@ pub struct LaunchAgentItem {
 /// Return `true` if `name` matches any Apple-owned LaunchAgent/container identifier prefix:
 /// `com.apple.*`, `group.com.apple.*`, `systemgroup.com.apple.*`, or
 /// `<10-char-TeamID>.{com.apple.,group.com.apple.,groups.com.apple.}*`.
+#[cfg(target_os = "macos")]
 fn is_apple_launch_agent_name(name: &str) -> bool {
     let norm = name.trim().to_ascii_lowercase();
     if norm.starts_with("com.apple.")
@@ -380,6 +551,7 @@ fn is_apple_launch_agent_name(name: &str) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
 fn query_user_launchd_disabled_overrides() -> FxHashMap<String, bool> {
     let domain = format!("gui/{}", current_uid());
     let Ok(out) = Command::new("/bin/launchctl")
@@ -395,6 +567,7 @@ fn query_user_launchd_disabled_overrides() -> FxHashMap<String, bool> {
     parse_launchctl_print_disabled(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[cfg(target_os = "macos")]
 fn parse_launchctl_print_disabled(output: &str) -> FxHashMap<String, bool> {
     let mut map = FxHashMap::default();
     for raw_line in output.lines() {
@@ -429,6 +602,159 @@ fn parse_launchctl_print_disabled(output: &str) -> FxHashMap<String, bool> {
 ///
 /// Results are sorted: user non-Apple first, then user Apple, then global, alphabetically by `label`.
 pub fn list_launch_agents(home: &Path) -> Vec<LaunchAgentItem> {
+    #[cfg(target_os = "macos")]
+    {
+        list_launch_agents_macos(home)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        list_autostart_linux(home)
+    }
+    #[cfg(windows)]
+    {
+        list_startup_windows(home)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_autostart_linux(home: &Path) -> Vec<LaunchAgentItem> {
+    let mut items = Vec::new();
+    for (dir, scope) in [
+        (home.join(".config/autostart"), LaunchAgentScope::User),
+        (PathBuf::from("/etc/xdg/autostart"), LaunchAgentScope::Global),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > 1_048_576 {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut in_main = false;
+            let mut label = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut exec = None;
+            let mut hidden = false;
+            for raw in content.lines() {
+                let line = raw.trim();
+                if line.starts_with('[') {
+                    in_main = line == "[Desktop Entry]";
+                    continue;
+                }
+                if !in_main {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "Name" => {
+                            let s = v.trim();
+                            if !s.is_empty() {
+                                label = s.to_string();
+                            }
+                        }
+                        "Exec" if exec.is_none() => {
+                            let s = v.trim();
+                            if !s.is_empty() {
+                                exec = Some(s.to_string());
+                            }
+                        }
+                        "Hidden" => hidden = v.trim().eq_ignore_ascii_case("true"),
+                        _ => {}
+                    }
+                }
+            }
+            let is_sys = label.to_ascii_lowercase().contains("open-clean-up")
+                || scope == LaunchAgentScope::Global;
+            items.push(LaunchAgentItem {
+                label,
+                program: exec,
+                plist_path: path,
+                scope,
+                run_at_load: true,
+                keep_alive: false,
+                disabled: hidden,
+                is_apple: is_sys && scope == LaunchAgentScope::Global,
+            });
+        }
+    }
+    items.sort_by(|a, b| {
+        (a.scope != LaunchAgentScope::User)
+            .cmp(&(b.scope != LaunchAgentScope::User))
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+    });
+    items
+}
+
+#[cfg(windows)]
+fn list_startup_windows(home: &Path) -> Vec<LaunchAgentItem> {
+    let mut items = Vec::new();
+    for entry in ocu_sys::winreg::list_run_entries() {
+        let scope = match entry.hive {
+            ocu_sys::winreg::RegHive::CurrentUser => LaunchAgentScope::User,
+            ocu_sys::winreg::RegHive::LocalMachine => LaunchAgentScope::Global,
+        };
+        let lower_name = entry.name.to_ascii_lowercase();
+        let lower_cmd = entry.command.to_ascii_lowercase();
+        let is_protected = lower_name.contains("securityhealth")
+            || lower_name.contains("windowsdefender")
+            || lower_cmd.contains(r"\windows\system32\");
+        items.push(LaunchAgentItem {
+            label: entry.name.clone(),
+            program: Some(entry.command),
+            plist_path: PathBuf::from(format!(r"{}\{}", entry.subkey, entry.name)),
+            scope,
+            run_at_load: true,
+            keep_alive: false,
+            disabled: entry.disabled,
+            is_apple: is_protected,
+        });
+    }
+    let startup_dir = home.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup");
+    if let Ok(entries) = std::fs::read_dir(&startup_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let label = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !label.is_empty() && !label.eq_ignore_ascii_case("desktop") {
+                    items.push(LaunchAgentItem {
+                        label,
+                        program: Some(path.display().to_string()),
+                        plist_path: path,
+                        scope: LaunchAgentScope::User,
+                        run_at_load: true,
+                        keep_alive: false,
+                        disabled: false,
+                        is_apple: false,
+                    });
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        (a.scope != LaunchAgentScope::User)
+            .cmp(&(b.scope != LaunchAgentScope::User))
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+    });
+    items
+}
+
+#[cfg(target_os = "macos")]
+fn list_launch_agents_macos(home: &Path) -> Vec<LaunchAgentItem> {
     let user_overrides = query_user_launchd_disabled_overrides();
     let mut items = Vec::new();
     scan_launch_agents_dir(
@@ -464,6 +790,7 @@ pub fn list_launch_agents(home: &Path) -> Vec<LaunchAgentItem> {
     items
 }
 
+#[cfg(target_os = "macos")]
 fn scan_launch_agents_dir(
     dir: &Path,
     scope: LaunchAgentScope,
@@ -473,10 +800,10 @@ fn scan_launch_agents_dir(
     let Ok(dir_fd) = open_dir_nofollow_any(dir) else {
         return;
     };
-    let Ok(dir_stat) = fstat_fd_realdev(dir_fd.as_fd()) else {
+    let Ok(dir_stat) = fstat_fd_realdev(dir_fd.as_handle()) else {
         return;
     };
-    let Ok(canon_dir) = fd_getpath(dir_fd.as_fd()) else {
+    let Ok(canon_dir) = fd_getpath(dir_fd.as_handle()) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&canon_dir) else {
@@ -494,10 +821,10 @@ fn scan_launch_agents_dir(
 
         // Anchor directly on `dir_fd` with `O_NOFOLLOW | O_NONBLOCK | O_RESOLVE_BENEATH` so
         // swapped symlinks and FIFOs can never be followed or block the scanner.
-        let Ok(file) = openat_file_nocache_nofollow(dir_fd.as_fd(), &file_name) else {
+        let Ok(file) = openat_file_nocache_nofollow(dir_fd.as_handle(), &file_name) else {
             continue;
         };
-        let Ok(st) = fstat_fd_realdev(file.as_fd()) else {
+        let Ok(st) = fstat_file_realdev(&file) else {
             continue;
         };
         if !st.is_file()
@@ -509,7 +836,7 @@ fn scan_launch_agents_dir(
             continue;
         }
 
-        let plist_path = fd_getpath(file.as_fd()).unwrap_or_else(|_| canon_dir.join(&file_name));
+        let plist_path = file_getpath(&file).unwrap_or_else(|_| canon_dir.join(&file_name));
         let Ok(val) =
             plist::Value::from_reader(BufReader::new(file.take(MAX_LAUNCH_AGENT_PLIST_BYTES)))
         else {
@@ -583,22 +910,39 @@ fn scan_launch_agents_dir(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn shell_single_quote(s: &str) -> String {
     let escaped = s.replace('\'', "'\\''");
     format!("'{escaped}'")
 }
 
-/// Format the exact `/bin/launchctl` command preview for toggling a per-user LaunchAgent.
+/// Format the exact OS command preview for toggling a per-user startup item.
 pub fn preview_toggle_launch_agent(label: &str, plist_path: &Path, enable: bool) -> String {
-    let uid = current_uid();
-    let quoted_path = shell_single_quote(&plist_path.display().to_string());
-    if enable {
-        format!("/bin/launchctl enable gui/{uid}/{label} && /bin/launchctl bootstrap gui/{uid} {quoted_path}")
-    } else {
-        format!("/bin/launchctl disable gui/{uid}/{label} && /bin/launchctl bootout gui/{uid} {quoted_path}")
+    #[cfg(target_os = "macos")]
+    {
+        let uid = current_uid();
+        let quoted_path = shell_single_quote(&plist_path.display().to_string());
+        if enable {
+            format!("/bin/launchctl enable gui/{uid}/{label} && /bin/launchctl bootstrap gui/{uid} {quoted_path}")
+        } else {
+            format!("/bin/launchctl disable gui/{uid}/{label} && /bin/launchctl bootout gui/{uid} {quoted_path}")
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = label;
+        let state = if enable { "false" } else { "true" };
+        format!("set Hidden={state} in {}", plist_path.display())
+    }
+    #[cfg(windows)]
+    {
+        let _ = plist_path;
+        let flag = if enable { "0x02 (enabled)" } else { "0x03 (disabled)" };
+        format!(r"reg HKCU\...\StartupApproved\Run\{label} = {flag}")
     }
 }
 
+#[cfg(target_os = "macos")]
 fn validate_user_launch_agent_label(label: &str) -> Result<(), CoreError> {
     if label.is_empty() || label.len() > 255 {
         return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
@@ -641,6 +985,150 @@ fn validate_user_launch_agent_label(label: &str) -> Result<(), CoreError> {
 /// `<TeamID>.{com.apple.,groups.com.apple.}`), `open-clean-up`, invalid labels, symlinks, `..`,
 /// and any path outside canonical `<home>/Library/LaunchAgents`.
 pub fn toggle_user_launch_agent(
+    home: &Path,
+    label: &str,
+    plist_path: &Path,
+    enable: bool,
+) -> Result<String, CoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        toggle_user_launch_agent_macos(home, label, plist_path, enable)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        toggle_user_autostart_linux(home, label, plist_path, enable)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (home, plist_path);
+        toggle_user_startup_windows(label, enable)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn toggle_user_autostart_linux(
+    home: &Path,
+    label: &str,
+    desktop_path: &Path,
+    enable: bool,
+) -> Result<String, CoreError> {
+    use std::io::Write;
+    if label.is_empty() || label.to_ascii_lowercase().contains("open-clean-up") {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+            "refusing to toggle autostart entry: {label:?}"
+        ))));
+    }
+    if desktop_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(
+            "parent traversal disallowed in autostart path".to_string(),
+        )));
+    }
+    let Some(file_name) = desktop_path.file_name().and_then(|n| n.to_str()) else {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(
+            "invalid autostart filename".to_string(),
+        )));
+    };
+    if !file_name.to_ascii_lowercase().ends_with(".desktop") {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+            "not a .desktop file: {file_name:?}"
+        ))));
+    }
+    let autostart_dir = home.join(".config/autostart");
+    let dir_fd = open_dir_nofollow_any(&autostart_dir)?;
+    let canon_dir = ocu_sys::fs_ops::fd_getpath(dir_fd.as_handle())?;
+    let file = ocu_sys::fs_ops::openat_file_nocache_nofollow(
+        dir_fd.as_handle(),
+        std::ffi::OsStr::new(file_name),
+    )?;
+    let st = ocu_sys::fs_ops::fstat_file_realdev(&file)?;
+    if !st.is_file() || st.is_symlink() || st.size > 1_048_576 {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(
+            "autostart entry failed file checks".to_string(),
+        )));
+    }
+    let verified = ocu_sys::fs_ops::file_getpath(&file)?;
+    if verified.parent() != Some(canon_dir.as_path()) {
+        return Err(CoreError::Blocked(BlockedReason::ToctouSymlinkOrEscape(
+            "autostart entry escaped ~/.config/autostart".to_string(),
+        )));
+    }
+    let content = std::fs::read_to_string(&verified)?;
+    let target_val = if enable { "false" } else { "true" };
+    let mut updated = Vec::new();
+    let mut in_main = false;
+    let mut replaced = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if in_main && !replaced {
+                updated.push(format!("Hidden={target_val}"));
+                replaced = true;
+            }
+            in_main = trimmed == "[Desktop Entry]";
+            updated.push(line.to_string());
+            continue;
+        }
+        if in_main && trimmed.starts_with("Hidden=") {
+            updated.push(format!("Hidden={target_val}"));
+            replaced = true;
+        } else {
+            updated.push(line.to_string());
+        }
+    }
+    if in_main && !replaced {
+        updated.push(format!("Hidden={target_val}"));
+    }
+    let mut new_text = updated.join("\n");
+    new_text.push('\n');
+    let tmp_path = canon_dir.join(format!(".{file_name}.ocu.tmp"));
+    let mut tmp = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    tmp.write_all(new_text.as_bytes())?;
+    tmp.sync_all()?;
+    drop(tmp);
+    std::fs::rename(&tmp_path, &verified)?;
+    Ok(format!(
+        "{} autostart entry {label}.",
+        if enable { "Enabled" } else { "Disabled" }
+    ))
+}
+
+#[cfg(windows)]
+fn toggle_user_startup_windows(label: &str, enable: bool) -> Result<String, CoreError> {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || lower.contains("open-clean-up")
+        || lower.contains("securityhealth")
+        || lower.contains("windowsdefender")
+    {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+            "refusing to toggle protected startup item: {trimmed:?}"
+        ))));
+    }
+    let exists_hkcu = ocu_sys::winreg::list_run_entries().iter().any(|e| {
+        e.hive == ocu_sys::winreg::RegHive::CurrentUser && e.name.eq_ignore_ascii_case(trimmed)
+    });
+    if !exists_hkcu {
+        return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
+            "startup item {trimmed:?} is not in HKCU Run"
+        ))));
+    }
+    ocu_sys::winreg::set_hkcu_startup_approved(trimmed, enable)?;
+    Ok(format!(
+        "{} startup item {trimmed}.",
+        if enable { "Enabled" } else { "Disabled" }
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn toggle_user_launch_agent_macos(
     home: &Path,
     label: &str,
     plist_path: &Path,
@@ -690,13 +1178,13 @@ pub fn toggle_user_launch_agent(
             "cannot verify user LaunchAgents directory {expected_dir:?}: {e}"
         )))
     })?;
-    let mnt = fstatfs_info(expected_fd.as_fd())?;
+    let mnt = fstatfs_info(expected_fd.as_handle())?;
     if !mnt.is_local || mnt.is_rdonly {
         return Err(CoreError::Blocked(BlockedReason::DenylistedPath(format!(
             "user LaunchAgents mount must be local and writable: {expected_dir:?}"
         ))));
     }
-    let dir_stat = fstat_fd_realdev(expected_fd.as_fd())?;
+    let dir_stat = fstat_fd_realdev(expected_fd.as_handle())?;
     if let Ok(ssv_stat) = lstat_realdev(Path::new("/"))
         && dir_stat.real_dev == ssv_stat.real_dev
     {
@@ -707,7 +1195,7 @@ pub fn toggle_user_launch_agent(
             "user LaunchAgents directory failed ownership/flag verification: {expected_dir:?}"
         ))));
     }
-    let canon_dir = fd_getpath(expected_fd.as_fd())?;
+    let canon_dir = fd_getpath(expected_fd.as_handle())?;
 
     // Verify `plist_path.parent()` resolves to the exact same `(real_dev, ino)` AND canonical path.
     let parent_fd = open_dir_nofollow_any(parent).map_err(|e| {
@@ -715,8 +1203,8 @@ pub fn toggle_user_launch_agent(
             "cannot verify LaunchAgent parent {parent:?}: {e}"
         )))
     })?;
-    let parent_stat = fstat_fd_realdev(parent_fd.as_fd())?;
-    let canon_parent = fd_getpath(parent_fd.as_fd())?;
+    let parent_stat = fstat_fd_realdev(parent_fd.as_handle())?;
+    let canon_parent = fd_getpath(parent_fd.as_handle())?;
     if parent_stat.real_dev != dir_stat.real_dev
         || parent_stat.ino != dir_stat.ino
         || canon_parent != canon_dir
@@ -728,13 +1216,13 @@ pub fn toggle_user_launch_agent(
 
     // Open target `.plist` anchored on `expected_fd` (`O_NOFOLLOW | O_NONBLOCK | O_RESOLVE_BENEATH`).
     let file =
-        openat_file_nocache_nofollow(expected_fd.as_fd(), OsStr::new(rel_name.file_name()))
+        openat_file_nocache_nofollow(expected_fd.as_handle(), OsStr::new(rel_name.file_name()))
             .map_err(|e| {
                 CoreError::Blocked(BlockedReason::DenylistedPath(format!(
                     "refusing LaunchAgent plist {file_name:?}: {e}"
                 )))
             })?;
-    let file_stat = fstat_fd_realdev(file.as_fd())?;
+    let file_stat = fstat_file_realdev(&file)?;
     if !file_stat.is_file()
         || file_stat.is_symlink()
         || file_stat.has_protected_flags()
@@ -749,7 +1237,7 @@ pub fn toggle_user_launch_agent(
         ))));
     }
 
-    let verified_plist = fd_getpath(file.as_fd())?;
+    let verified_plist = file_getpath(&file)?;
     if verified_plist.parent() != Some(canon_dir.as_path()) {
         return Err(CoreError::Blocked(BlockedReason::ToctouSymlinkOrEscape(
             format!(

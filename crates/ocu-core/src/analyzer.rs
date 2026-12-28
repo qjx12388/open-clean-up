@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -241,7 +240,7 @@ fn process_analyze_dir<'scope, 'ctx: 'scope>(
                 if ctx.cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let batch = read_dir_bulk_while(dirfd.as_fd(), buf, |entry| {
+                let batch = read_dir_bulk_while(dirfd.as_handle(), buf, |entry| {
                     if ctx.cancel.load(Ordering::Relaxed) {
                         return ControlFlow::Break(());
                     }
@@ -676,7 +675,7 @@ fn process_topk_dir<'scope, 'ctx: 'scope>(
                 if ctx.cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let batch = read_dir_bulk_while(dirfd.as_fd(), buf, |entry| {
+                let batch = read_dir_bulk_while(dirfd.as_handle(), buf, |entry| {
                     if ctx.cancel.load(Ordering::Relaxed) {
                         return ControlFlow::Break(());
                     }

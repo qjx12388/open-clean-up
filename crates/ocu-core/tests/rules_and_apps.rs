@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Unit and isolated APFS tempdir sandbox tests for `ocu_core::{config, rules, apps, maintenance}`.
 //!
 //! All tests run inside temporary directories with injectable `PolicyRoots::for_sandbox` and NEVER

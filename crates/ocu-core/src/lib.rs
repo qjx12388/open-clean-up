@@ -15,6 +15,14 @@ pub mod executor;
 pub mod maintenance;
 pub mod monitor;
 pub mod rules;
+#[cfg(target_os = "linux")]
+mod rules_linux;
+#[cfg(windows)]
+mod rules_windows;
+#[cfg(target_os = "linux")]
+mod apps_linux;
+#[cfg(windows)]
+mod apps_windows;
 pub mod scanner;
 
 use ocu_safety::{BlockedReason, SafetyError};
@@ -24,7 +32,7 @@ use thiserror::Error;
 /// Unified error type across all `ocu-core` modules.
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("macOS syscall error: {0}")]
+    #[error("OS syscall error: {0}")]
     Sys(#[from] SysError),
     #[error("safety error: {0}")]
     Safety(#[from] SafetyError),

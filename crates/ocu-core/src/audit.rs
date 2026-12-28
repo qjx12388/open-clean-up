@@ -73,12 +73,11 @@ impl AuditLog {
         Self { dir }
     }
 
-    /// Return the default macOS audit directory:
-    /// `~/Library/Application Support/open-clean-up/audit`.
+    /// Return the default platform audit directory (`default_audit_dir(home)`).
     pub fn default_dir() -> Result<PathBuf, CoreError> {
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| CoreError::Audit("HOME environment variable not set".to_string()))?;
-        Ok(PathBuf::from(home).join("Library/Application Support/open-clean-up/audit"))
+        let home = ocu_sys::fs_ops::user_home_dir()
+            .ok_or_else(|| CoreError::Audit("home directory environment variable not set".to_string()))?;
+        Ok(crate::config::default_audit_dir(&home))
     }
 
     /// Construct an [`AuditLog`] at [`Self::default_dir`].

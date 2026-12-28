@@ -22,7 +22,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -346,7 +345,7 @@ fn collect_size_buckets<'scope, 'ctx: 'scope>(
                 if ctx.cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let batch = read_dir_bulk_while(dirfd.as_fd(), buf, |entry| {
+                let batch = read_dir_bulk_while(dirfd.as_handle(), buf, |entry| {
                     if ctx.cancel.load(Ordering::Relaxed) {
                         return ControlFlow::Break(());
                     }
@@ -500,7 +499,7 @@ fn open_candidate_nocache(
 ) -> Result<std::fs::File, CoreError> {
     let parent_rel = rel.parent().unwrap_or(Path::new("."));
     let parent_fd = openat_dir_beneath(root.as_fd(), parent_rel)?;
-    let file = openat_file_nocache_nofollow(parent_fd.as_fd(), rel.file_name())?;
+    let file = openat_file_nocache_nofollow(parent_fd.as_handle(), rel.file_name())?;
     Ok(file)
 }
 
@@ -626,13 +625,17 @@ mod tests {
         let clone_src = dir.join("clone_1.bin");
         let clone_dst = dir.join("clone_2.bin");
         fs::write(&clone_src, vec![0x42u8; 24_576]).unwrap();
-        let cp_ok = Command::new("/bin/cp")
-            .arg("-c")
-            .arg(&clone_src)
-            .arg(&clone_dst)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let cp_ok = if cfg!(target_os = "macos") {
+            Command::new("/bin/cp")
+                .arg("-c")
+                .arg(&clone_src)
+                .arg(&clone_dst)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
         let roots = PolicyRoots::for_sandbox(&home, vec![]).unwrap();
         let gate = SafetyGate::with_processes(roots, RunningProcessSnapshot::empty()).unwrap();

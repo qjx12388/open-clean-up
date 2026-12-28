@@ -33,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::BufReader;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -43,11 +42,6 @@ pub const STALE_TEMP_AGE_SECS: u64 = 24 * 60 * 60;
 
 /// Grace period (seconds) before treating a recently modified `.plist` as broken.
 const RECENT_PLIST_GRACE_SECS: u64 = 60;
-
-/// Darwin errno codes for permission / missing path handling.
-const ERRNO_ENOENT: i32 = 2;
-const ERRNO_EPERM: i32 = 1;
-const ERRNO_EACCES: i32 = 13;
 
 /// High-level cleanup rule categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -90,8 +84,20 @@ pub enum RootBase {
     Home(&'static str),
     /// Exact absolute system path (e.g. `/Library/Caches`, `/private/tmp`).
     Absolute(&'static str),
-    /// Per-user Darwin temp directory (`DARWIN_USER_TEMP_DIR` / `$TMPDIR`).
+    /// Per-user platform temp directory (`DARWIN_USER_TEMP_DIR` / `$TMPDIR` / `%TEMP%`).
     DarwinTempDir,
+    /// Environment variable base directory with optional relative suffix, falling back to `home/fallback_rel`.
+    EnvOrHome {
+        env: &'static str,
+        suffix: &'static str,
+        fallback_rel: &'static str,
+    },
+    /// Environment variable base directory with optional relative suffix, falling back to `fallback_abs`.
+    EnvOrAbs {
+        env: &'static str,
+        suffix: &'static str,
+        fallback_abs: &'static str,
+    },
 }
 
 impl RootBase {
@@ -107,6 +113,38 @@ impl RootBase {
             }
             Self::Absolute(abs) => Some(PathBuf::from(abs)),
             Self::DarwinTempDir => roots.darwin_temp_dir().map(Path::to_path_buf),
+            Self::EnvOrHome {
+                env,
+                suffix,
+                fallback_rel,
+            } => {
+                if let Some(val) = std::env::var_os(env).filter(|v| !v.is_empty()) {
+                    let mut p = PathBuf::from(val);
+                    if !suffix.is_empty() {
+                        p.push(suffix);
+                    }
+                    Some(p)
+                } else if fallback_rel.is_empty() {
+                    Some(roots.home().to_path_buf())
+                } else {
+                    Some(roots.home().join(fallback_rel))
+                }
+            }
+            Self::EnvOrAbs {
+                env,
+                suffix,
+                fallback_abs,
+            } => {
+                if let Some(val) = std::env::var_os(env).filter(|v| !v.is_empty()) {
+                    let mut p = PathBuf::from(val);
+                    if !suffix.is_empty() {
+                        p.push(suffix);
+                    }
+                    Some(p)
+                } else {
+                    Some(PathBuf::from(fallback_abs))
+                }
+            }
         }
     }
 }
@@ -436,6 +474,7 @@ pub fn authorize_candidates<'a>(
 
 /// Direct children of `~/Library/Caches` owned by specialized Developer/Browser rules so
 /// `user-app-caches` never double-counts them.
+#[cfg(target_os = "macos")]
 const SPECIALIZED_USER_CACHE_ENTRIES: &[&str] = &[
     "Homebrew",
     "pip",
@@ -455,6 +494,7 @@ const SPECIALIZED_USER_CACHE_ENTRIES: &[&str] = &[
 ];
 
 /// Direct children of `~/Library/Logs` owned by specialized rules.
+#[cfg(target_os = "macos")]
 const SPECIALIZED_USER_LOG_ENTRIES: &[&str] = &["DiagnosticReports", "open-clean-up"];
 
 /// Safe Chromium profile cache subdirectories (NEVER includes Cookies, Login Data, History,
@@ -466,8 +506,25 @@ const CHROMIUM_SAFE_CACHE_SUBDIRS: &[&str] = &[
     "Service Worker/CacheStorage",
 ];
 
-/// Return the complete declarative macOS cleanup rule catalog (~43 rules).
+/// Return the declarative cleanup rule catalog for the current platform.
 pub fn builtin_rules() -> Vec<CleanupRule> {
+    #[cfg(target_os = "macos")]
+    {
+        builtin_rules_macos()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::rules_linux::builtin_rules_linux()
+    }
+    #[cfg(windows)]
+    {
+        crate::rules_windows::builtin_rules_windows()
+    }
+}
+
+/// Return the complete declarative macOS cleanup rule catalog (~43 rules).
+#[cfg(target_os = "macos")]
+fn builtin_rules_macos() -> Vec<CleanupRule> {
     vec![
         // =====================================================================
         // 1. System & User Junk (10 rules)
@@ -1740,7 +1797,7 @@ fn scan_children_of(
         }) {
             Ok(n) => n,
             Err(err) => {
-                if is_permission_errno(err.raw_os_error()) {
+                if err.is_permission_denied() {
                     out.skipped_permission_denied.push(SkippedPermission {
                         rule_id: rule.id.to_string(),
                         rule_name: rule.name.to_string(),
@@ -1832,7 +1889,7 @@ fn scan_children_of(
                                 (summary.alloc_bytes, summary.logical_bytes, summary.file_count)
                             }
                             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-                            Err(CoreError::Sys(err)) if is_permission_errno(err.raw_os_error()) => {
+                            Err(CoreError::Sys(err)) if err.is_permission_denied() => {
                                 return Ok(ChildOutcome::SkippedPermission(SkippedPermission {
                                     rule_id: rule.id.to_string(),
                                     rule_name: rule.name.to_string(),
@@ -1916,7 +1973,7 @@ fn scan_whole_dir(
     let st = match fstatat_realdev(parent_root.as_fd(), rel_path.file_name()) {
         Ok(st) => st,
         Err(err) => {
-            if is_permission_errno(err.raw_os_error()) {
+            if err.is_permission_denied() {
                 out.skipped_permission_denied.push(SkippedPermission {
                     rule_id: rule.id.to_string(),
                     rule_name: rule.name.to_string(),
@@ -2004,7 +2061,7 @@ fn scan_whole_dir(
                 (summary.alloc_bytes, summary.logical_bytes, summary.file_count)
             }
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-            Err(CoreError::Sys(err)) if is_permission_errno(err.raw_os_error()) => {
+            Err(CoreError::Sys(err)) if err.is_permission_denied() => {
                 out.skipped_permission_denied.push(SkippedPermission {
                     rule_id: rule.id.to_string(),
                     rule_name: rule.name.to_string(),
@@ -2136,7 +2193,7 @@ fn scan_chromium_profile_caches(
     let dirfd = match open_dir_nofollow_any(user_data_dir) {
         Ok(fd) => fd,
         Err(err) => {
-            if is_permission_errno(err.raw_os_error()) {
+            if err.is_permission_denied() {
                 out.skipped_permission_denied.push(SkippedPermission {
                     rule_id: rule.id.to_string(),
                     rule_name: rule.name.to_string(),
@@ -2149,7 +2206,7 @@ fn scan_chromium_profile_caches(
         }
     };
 
-    let Ok(base_canon) = CanonicalPath::from_open_fd(dirfd.as_fd()) else {
+    let Ok(base_canon) = CanonicalPath::from_open_fd(dirfd.as_handle()) else {
         return Ok(());
     };
     let mut profile_dirs = Vec::new();
@@ -2158,7 +2215,7 @@ fn scan_chromium_profile_caches(
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::Cancelled);
         }
-        let n = match read_dir_bulk(dirfd.as_fd(), &mut buf, |e| {
+        let n = match read_dir_bulk(dirfd.as_handle(), &mut buf, |e| {
             if e.entry_error.is_none()
                 && e.is_dir()
                 && !e.is_dataless()
@@ -2215,7 +2272,7 @@ fn scan_firefox_profile_caches(
     let dirfd = match open_dir_nofollow_any(profiles_dir) {
         Ok(fd) => fd,
         Err(err) => {
-            if is_permission_errno(err.raw_os_error()) {
+            if err.is_permission_denied() {
                 out.skipped_permission_denied.push(SkippedPermission {
                     rule_id: rule.id.to_string(),
                     rule_name: rule.name.to_string(),
@@ -2228,7 +2285,7 @@ fn scan_firefox_profile_caches(
         }
     };
 
-    let Ok(base_canon) = CanonicalPath::from_open_fd(dirfd.as_fd()) else {
+    let Ok(base_canon) = CanonicalPath::from_open_fd(dirfd.as_handle()) else {
         return Ok(());
     };
     let mut cache2_dirs = Vec::new();
@@ -2237,7 +2294,7 @@ fn scan_firefox_profile_caches(
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::Cancelled);
         }
-        let n = match read_dir_bulk(dirfd.as_fd(), &mut buf, |e| {
+        let n = match read_dir_bulk(dirfd.as_handle(), &mut buf, |e| {
             if e.entry_error.is_none()
                 && e.is_dir()
                 && !e.is_dataless()
@@ -2576,7 +2633,7 @@ fn scan_volume_trashes(
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::Cancelled);
         }
-        let n = match read_dir_bulk(vol_fd.as_fd(), &mut buf, |e| {
+        let n = match read_dir_bulk(vol_fd.as_handle(), &mut buf, |e| {
             // Skip symlinks (e.g. `/Volumes/Macintosh HD -> /`), non-directories, dataless entries.
             if e.entry_error.is_none()
                 && e.is_dir()
@@ -2598,7 +2655,7 @@ fn scan_volume_trashes(
         let Ok(fd) = open_dir_nofollow_any(&vol_path) else {
             continue;
         };
-        let Ok(mnt) = fstatfs_info(fd.as_fd()) else {
+        let Ok(mnt) = fstatfs_info(fd.as_handle()) else {
             continue;
         };
         // Strictly skip non-local (SMB/NFS/AFP), read-only, or boot root mount.
@@ -2680,16 +2737,12 @@ fn record_root_open_error(
     }
 }
 
-fn is_permission_errno(errno: Option<i32>) -> bool {
-    matches!(errno, Some(ERRNO_EPERM) | Some(ERRNO_EACCES))
-}
-
 fn is_safety_missing_error(err: &SafetyError) -> bool {
-    matches!(err, SafetyError::Sys(s) if s.raw_os_error() == Some(ERRNO_ENOENT))
+    matches!(err, SafetyError::Sys(s) if s.is_not_found())
 }
 
 fn is_safety_permission_error(err: &SafetyError) -> bool {
-    matches!(err, SafetyError::Sys(s) if is_permission_errno(s.raw_os_error()))
+    matches!(err, SafetyError::Sys(s) if s.is_permission_denied())
 }
 
 fn is_apple_owned_cache_name(norm_name: &str) -> bool {
@@ -2795,5 +2848,27 @@ fn describe_root_base(base: RootBase) -> String {
         RootBase::Home(rel) => format!("~/{rel}"),
         RootBase::Absolute(abs) => abs.to_string(),
         RootBase::DarwinTempDir => "$DARWIN_USER_TEMP_DIR".to_string(),
+        RootBase::EnvOrHome {
+            env,
+            suffix,
+            fallback_rel,
+        } => {
+            if suffix.is_empty() {
+                format!("${env} (fallback ~/{fallback_rel})")
+            } else {
+                format!("${env}/{suffix} (fallback ~/{fallback_rel})")
+            }
+        }
+        RootBase::EnvOrAbs {
+            env,
+            suffix,
+            fallback_abs,
+        } => {
+            if suffix.is_empty() {
+                format!("${env} (fallback {fallback_abs})")
+            } else {
+                format!("${env}/{suffix} (fallback {fallback_abs})")
+            }
+        }
     }
 }

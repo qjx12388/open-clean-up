@@ -11,15 +11,13 @@ use ocu_sys::bulk::{
     BulkAttrBuffer, BulkEntry, ObjType, getattrlistat_private_size, read_dir_bulk_while,
 };
 use ocu_sys::constants::{SF_FIRMLINK, SF_RESTRICTED, UF_DATAVAULT};
-use ocu_sys::fs_ops::{fstat_fd_realdev, openat_dir_beneath, p_core_count};
+use ocu_sys::fs_ops::{DirHandle, fstat_fd_realdev, openat_dir_beneath, p_core_count};
 use ocu_sys::iopolicy::raise_nofile_limit;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::ops::ControlFlow;
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -292,15 +290,14 @@ impl<'a> ProgressTracker<'a> {
 /// (`.app`, `.framework`, `.appex`, `.xpc`, `.kext`, `.dext`, `.plugin`).
 #[inline]
 pub(crate) fn is_signed_bundle_dir_name(name: &OsStr) -> bool {
-    let bytes = name.as_bytes();
-    if !bytes.contains(&b'.') {
+    let s = name.to_string_lossy();
+    if !s.contains('.') {
         return false;
     }
-    PROTECTED_BUNDLE_SUFFIXES.iter().any(|suffix| {
-        let sbytes = suffix.as_bytes();
-        bytes.len() > sbytes.len()
-            && bytes[bytes.len() - sbytes.len()..].eq_ignore_ascii_case(sbytes)
-    })
+    let lower = s.to_ascii_lowercase();
+    PROTECTED_BUNDLE_SUFFIXES
+        .iter()
+        .any(|suffix| lower.len() > suffix.len() && lower.ends_with(suffix))
 }
 
 /// Classification of a directory child entry during APFS traversal.
@@ -576,7 +573,7 @@ pub fn scan_subtree_summary_beneath(
 
     // Single descriptor-anchored stat check verifying no mount crossing, SSV, dataless,
     // protected BSD flags, or pinned protected inode at the child boundary.
-    let st = match fstat_fd_realdev(first_fd.as_fd()) {
+    let st = match fstat_fd_realdev(first_fd.as_handle()) {
         Ok(st) => st,
         Err(e) => {
             let mut summary = SubtreeSummary::default();
@@ -622,7 +619,7 @@ fn scan_subtree_summary_from_fd(
     root: &VerifiedRootDir,
     start_rel: PathBuf,
     start_canon: &CanonicalPath,
-    first_fd: OwnedFd,
+    first_fd: DirHandle,
     gate: &SafetyGate,
     cancel: &AtomicBool,
     progress: Option<&Sender<ScanProgress>>,
@@ -717,7 +714,7 @@ fn scan_subtree_summary_from_fd(
 type ChildDirTask = (PathBuf, Option<CanonicalPath>, bool);
 
 fn drain_summary_dir_fd(
-    dirfd: OwnedFd,
+    dirfd: DirHandle,
     cur_rel: &Path,
     cur_canon: Option<&CanonicalPath>,
     cur_is_bundle: bool,
@@ -733,7 +730,7 @@ fn drain_summary_dir_fd(
             if ctx.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let batch = read_dir_bulk_while(dirfd.as_fd(), buf, |entry| {
+            let batch = read_dir_bulk_while(dirfd.as_handle(), buf, |entry| {
                 if ctx.cancel.load(Ordering::Relaxed) {
                     return ControlFlow::Break(());
                 }
@@ -816,7 +813,7 @@ fn drain_summary_dir_fd(
                             let priv_bytes = if ctx.priv_probes.fetch_add(1, Ordering::Relaxed)
                                 < MAX_PRIVATE_SIZE_PROBES_PER_SCAN
                             {
-                                getattrlistat_private_size(dirfd.as_fd(), entry.name)
+                                getattrlistat_private_size(dirfd.as_handle(), entry.name)
                                     .unwrap_or(entry.alloc_size)
                             } else {
                                 entry.alloc_size
@@ -969,7 +966,7 @@ pub fn scan_dir_entries_for_target(
             if cancel.load(Ordering::Relaxed) {
                 return Err(CoreError::Cancelled);
             }
-            let n = read_dir_bulk_while(dirfd.as_fd(), buf, |entry| {
+            let n = read_dir_bulk_while(dirfd.as_handle(), buf, |entry| {
                 if cancel.load(Ordering::Relaxed) {
                     return ControlFlow::Break(());
                 }
@@ -1052,7 +1049,7 @@ pub fn scan_dir_entries_for_target(
     Ok(entries)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use ocu_safety::{AllowlistScope, PolicyRoots, RunningProcessSnapshot};

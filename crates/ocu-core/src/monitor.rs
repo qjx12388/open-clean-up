@@ -10,7 +10,7 @@
 
 use crate::CoreError;
 use ocu_sys::fs_ops::current_uid;
-use ocu_sys::process::list_running_process_paths;
+use ocu_sys::process::{sample_live_processes, send_process_signal, system_ram_and_cores};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,11 +23,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_DIAG_READ_BYTES: usize = 16 * 1024;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_UNIFIED_LOG_LINES: usize = 50_000;
 const MAX_MESSAGE_CHARS: usize = 200;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
+#[cfg(target_os = "macos")]
 const PROTECTED_PROCESS_NAMES: &[&str] = &[
     "kernel_task",
     "launchd",
@@ -53,7 +55,68 @@ const PROTECTED_PROCESS_NAMES: &[&str] = &[
     "open-clean-up-gui",
 ];
 
+#[cfg(target_os = "macos")]
 const PROTECTED_EXE_PREFIXES: &[&str] = &["/System/", "/sbin/", "/usr/sbin/", "/usr/libexec/"];
+
+#[cfg(target_os = "linux")]
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "systemd",
+    "init",
+    "kthreadd",
+    "dbus-daemon",
+    "dbus-broker",
+    "systemd-journald",
+    "systemd-logind",
+    "systemd-udevd",
+    "systemd-resolved",
+    "networkmanager",
+    "gdm",
+    "sddm",
+    "lightdm",
+    "xorg",
+    "xwayland",
+    "gnome-shell",
+    "kwin_wayland",
+    "kwin_x11",
+    "pipewire",
+    "wireplumber",
+    "pulseaudio",
+    "sshd",
+    "open-clean-up",
+    "open-clean-up-gui",
+];
+
+#[cfg(target_os = "linux")]
+const PROTECTED_EXE_PREFIXES: &[&str] = &[
+    "/usr/lib/systemd/",
+    "/lib/systemd/",
+    "/sbin/",
+    "/usr/sbin/",
+];
+
+#[cfg(windows)]
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "system",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "dwm.exe",
+    "explorer.exe",
+    "fontdrvhost.exe",
+    "memory compression",
+    "msmpeng.exe",
+    "securityhealthservice.exe",
+    "open-clean-up.exe",
+    "open-clean-up-gui.exe",
+];
+
+#[cfg(windows)]
+const PROTECTED_EXE_PREFIXES: &[&str] = &[r"c:\windows\system32\", r"c:\windows\syswow64\"];
 
 /// Severity level for abnormal processes and error log entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -232,8 +295,16 @@ pub fn is_protected_process(
     name: &str,
     exe_path: Option<&Path>,
 ) -> bool {
+    #[cfg(unix)]
     if pid <= 1 || pid == self_pid || uid == 0 || uid != active_uid {
         return true;
+    }
+    #[cfg(windows)]
+    {
+        let _ = (uid, active_uid);
+        if pid <= 4 || pid == self_pid {
+            return true;
+        }
     }
     let lower = name.trim().to_ascii_lowercase();
     if PROTECTED_PROCESS_NAMES.contains(&lower.as_str()) {
@@ -241,7 +312,14 @@ pub fn is_protected_process(
     }
     if let Some(path) = exe_path {
         let s = path.to_string_lossy();
-        if PROTECTED_EXE_PREFIXES.iter().any(|p| s.starts_with(p)) {
+        #[cfg(windows)]
+        let matched = {
+            let sl = s.to_ascii_lowercase();
+            PROTECTED_EXE_PREFIXES.iter().any(|p| sl.starts_with(p))
+        };
+        #[cfg(not(windows))]
+        let matched = PROTECTED_EXE_PREFIXES.iter().any(|p| s.starts_with(p));
+        if matched {
             return true;
         }
     }
@@ -249,7 +327,15 @@ pub fn is_protected_process(
 }
 
 fn is_system_image_path(path: &str) -> bool {
-    PROTECTED_EXE_PREFIXES.iter().any(|p| path.starts_with(p))
+    #[cfg(windows)]
+    {
+        let lower = path.to_ascii_lowercase();
+        PROTECTED_EXE_PREFIXES.iter().any(|p| lower.starts_with(p))
+    }
+    #[cfg(not(windows))]
+    {
+        PROTECTED_EXE_PREFIXES.iter().any(|p| path.starts_with(p))
+    }
 }
 
 /// Extract `Foo` from `.../Foo.app/Contents/...` when present.
@@ -281,9 +367,9 @@ fn effective_mem_thresholds(config: &MonitorConfig, total_ram: u64) -> (u64, u64
 }
 
 fn path_basename(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
     trimmed
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed)
@@ -1159,15 +1245,557 @@ pub fn parse_unified_log_ndjson<R: BufRead>(
     (events_scanned, entries, per_pid)
 }
 
-fn query_sysctl_u64(name: &str) -> Option<u64> {
-    let out = Command::new("/usr/sbin/sysctl")
-        .args(["-n", name])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Stream NDJSON lines emitted by Linux `journalctl -p err..emerg -o json --no-pager` and
+/// aggregate per-process error/critical bursts. Returns `(events_scanned, entries, per_pid_counts)`.
+pub fn parse_journalctl_ndjson<R: BufRead>(
+    mut reader: R,
+    min_burst: u64,
+    max_lines: usize,
+    cancel: &AtomicBool,
+) -> (u64, Vec<ErrorLogEntry>, FxHashMap<i32, (u64, u64)>) {
+    let mut events_scanned = 0u64;
+    let mut agg_map: HashMap<String, LogAgg> = HashMap::new();
+    let mut per_pid: FxHashMap<i32, (u64, u64)> = FxHashMap::default();
+    let mut line = String::new();
+
+    for _ in 0..max_lines {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let priority = val
+            .get("PRIORITY")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u8>().ok()).or_else(|| v.as_u64().map(|n| n as u8)))
+            .unwrap_or(6);
+        if priority > 3 {
+            continue;
+        }
+        events_scanned = events_scanned.saturating_add(1);
+        let is_fault = priority <= 2;
+
+        let exe = val.get("_EXE").and_then(Value::as_str).unwrap_or("");
+        let comm = val
+            .get("_COMM")
+            .or_else(|| val.get("SYSLOG_IDENTIFIER"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let pid = val
+            .get("_PID")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<i32>().ok()).or_else(|| v.as_i64().and_then(|n| i32::try_from(n).ok())));
+        let process_name = if !comm.is_empty() {
+            comm.to_string()
+        } else if !exe.is_empty() {
+            path_basename(exe)
+        } else {
+            "unknown".to_string()
+        };
+        let key = process_name.to_ascii_lowercase();
+        let ts_epoch = val
+            .get("__REALTIME_TIMESTAMP")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            .map(|us| us / 1_000_000)
+            .unwrap_or(0);
+        let subsystem = val
+            .get("_SYSTEMD_UNIT")
+            .or_else(|| val.get("SYSLOG_IDENTIFIER"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let msg = val
+            .get("MESSAGE")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_sys = is_system_image_path(exe);
+
+        let entry = agg_map.entry(key).or_insert_with(|| LogAgg {
+            process_name,
+            app_name: None,
+            is_system_path: is_sys,
+            pid,
+            error_count: 0,
+            fault_count: 0,
+            latest_ts: String::new(),
+            latest_epoch: 0,
+            sample_msg: String::new(),
+            subsystems: FxHashMap::default(),
+        });
+        entry.is_system_path |= is_sys;
+        if is_fault {
+            entry.fault_count = entry.fault_count.saturating_add(1);
+            if let Some(p) = pid
+                && p > 0
+            {
+                let slot = per_pid.entry(p).or_insert((0, 0));
+                slot.1 = slot.1.saturating_add(1);
+            }
+        } else {
+            entry.error_count = entry.error_count.saturating_add(1);
+            if let Some(p) = pid
+                && p > 0
+            {
+                let slot = per_pid.entry(p).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(1);
+            }
+        }
+        if ts_epoch >= entry.latest_epoch {
+            entry.latest_epoch = ts_epoch;
+            entry.latest_ts = ts_epoch.to_string();
+            if pid.is_some() {
+                entry.pid = pid;
+            }
+            if !msg.is_empty() {
+                entry.sample_msg = sanitize_excerpt(msg);
+            }
+        }
+        if let Some(sub) = subsystem {
+            *entry.subsystems.entry(sub.to_string()).or_insert(0) += 1;
+        }
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+
+    let mut entries = Vec::new();
+    for (key, agg) in agg_map {
+        let total = agg.error_count.saturating_add(agg.fault_count);
+        if agg.fault_count == 0 && total < min_burst {
+            continue;
+        }
+        let severity = if agg.fault_count >= 5 || total >= 100 {
+            AlertSeverity::Critical
+        } else if agg.fault_count >= 1 || total >= 25 {
+            AlertSeverity::Warning
+        } else {
+            AlertSeverity::Info
+        };
+        let top_subsystem = agg
+            .subsystems
+            .into_iter()
+            .max_by_key(|(_, c)| *c)
+            .map(|(n, _)| n);
+        let rec = recommend_for_log(
+            LogEventKind::UnifiedError,
+            &agg.process_name,
+            None,
+            agg.is_system_path,
+            &[],
+        );
+        entries.push(ErrorLogEntry {
+            id: format!("journal:{key}"),
+            source: "journald".to_string(),
+            kind: LogEventKind::UnifiedError,
+            severity,
+            process_name: agg.process_name,
+            app_name: None,
+            pid: agg.pid,
+            count: total,
+            fault_count: agg.fault_count,
+            timestamp: agg.latest_ts,
+            timestamp_epoch: agg.latest_epoch,
+            report_path: None,
+            subsystem: top_subsystem,
+            message: if agg.sample_msg.is_empty() {
+                format!("{total} journal error/critical events")
+            } else {
+                agg.sample_msg
+            },
+            recommendation: rec,
+        });
+    }
+    (events_scanned, entries, per_pid)
+}
+
+fn xml_attr<'a>(fragment: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}='");
+    if let Some(start) = fragment.find(&needle) {
+        let rest = &fragment[start + needle.len()..];
+        return rest.split('\'').next();
+    }
+    let needle_dq = format!("{attr}=\"");
+    if let Some(start) = fragment.find(&needle_dq) {
+        let rest = &fragment[start + needle_dq.len()..];
+        return rest.split('"').next();
+    }
+    None
+}
+
+fn xml_tag_text<'a>(fragment: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = fragment.find(&open)? + open.len();
+    let end = fragment[start..].find(&close)?;
+    Some(&fragment[start..start + end])
+}
+
+/// Parse XML output from Windows `wevtutil qe Application /f:xml` into aggregated error entries.
+pub fn parse_wevtutil_xml(xml: &str, min_burst: u64) -> (u64, Vec<ErrorLogEntry>) {
+    let mut events_scanned = 0u64;
+    let mut agg_map: HashMap<String, LogAgg> = HashMap::new();
+
+    for chunk in xml.split("<Event ").skip(1) {
+        let end = chunk.find("</Event>").unwrap_or(chunk.len());
+        let ev = &chunk[..end];
+        let level = xml_tag_text(ev, "Level")
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(4);
+        if level != 1 && level != 2 {
+            continue;
+        }
+        events_scanned = events_scanned.saturating_add(1);
+        let is_fault = level == 1;
+        let provider = ev
+            .find("<Provider")
+            .and_then(|i| xml_attr(&ev[i..], "Name"))
+            .unwrap_or("Application")
+            .to_string();
+        let ts = ev
+            .find("<TimeCreated")
+            .and_then(|i| xml_attr(&ev[i..], "SystemTime"))
+            .unwrap_or("")
+            .to_string();
+        let ts_epoch = parse_macos_timestamp_epoch(&ts.replace('T', " ")).unwrap_or(0);
+        let msg = xml_tag_text(ev, "Data").unwrap_or("").trim();
+        let key = provider.to_ascii_lowercase();
+
+        let entry = agg_map.entry(key).or_insert_with(|| LogAgg {
+            process_name: provider.clone(),
+            app_name: None,
+            is_system_path: false,
+            pid: None,
+            error_count: 0,
+            fault_count: 0,
+            latest_ts: String::new(),
+            latest_epoch: 0,
+            sample_msg: String::new(),
+            subsystems: FxHashMap::default(),
+        });
+        if is_fault {
+            entry.fault_count = entry.fault_count.saturating_add(1);
+        } else {
+            entry.error_count = entry.error_count.saturating_add(1);
+        }
+        if ts_epoch >= entry.latest_epoch {
+            entry.latest_epoch = ts_epoch;
+            entry.latest_ts = ts;
+            if !msg.is_empty() {
+                entry.sample_msg = sanitize_excerpt(msg);
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for (key, agg) in agg_map {
+        let total = agg.error_count.saturating_add(agg.fault_count);
+        if agg.fault_count == 0 && total < min_burst {
+            continue;
+        }
+        let severity = if agg.fault_count >= 1 || total >= 25 {
+            AlertSeverity::Critical
+        } else {
+            AlertSeverity::Warning
+        };
+        let rec = recommend_for_log(LogEventKind::UnifiedError, &agg.process_name, None, false, &[]);
+        entries.push(ErrorLogEntry {
+            id: format!("evtx:{key}"),
+            source: "EventLog".to_string(),
+            kind: LogEventKind::UnifiedError,
+            severity,
+            process_name: agg.process_name,
+            app_name: None,
+            pid: None,
+            count: total,
+            fault_count: agg.fault_count,
+            timestamp: agg.latest_ts,
+            timestamp_epoch: agg.latest_epoch,
+            report_path: None,
+            subsystem: Some("Application".to_string()),
+            message: if agg.sample_msg.is_empty() {
+                format!("{total} Windows Application error event(s)")
+            } else {
+                agg.sample_msg
+            },
+            recommendation: rec,
+        });
+    }
+    (events_scanned, entries)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_linux_crash_files(
+    dir: &Path,
+    lookback_days: u64,
+    cancel: &AtomicBool,
+) -> (usize, Vec<ErrorLogEntry>) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cutoff = now.saturating_sub(lookback_days.saturating_mul(86_400));
+    let mut scanned = 0usize;
+    let mut grouped: HashMap<String, ErrorLogEntry> = HashMap::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (0, Vec::new());
+    };
+    for item in rd.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("crash") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if lookback_days > 0 && mtime > 0 && mtime < cutoff {
+            continue;
+        }
+        scanned += 1;
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let mut buf = Vec::with_capacity(2048);
+        if file.take(MAX_DIAG_READ_BYTES as u64).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut exe = String::new();
+        for line in text.lines().take(60) {
+            if let Some(v) = line.strip_prefix("ExecutablePath:") {
+                exe = v.trim().to_string();
+                break;
+            }
+        }
+        let proc_name = if !exe.is_empty() {
+            path_basename(&exe)
+        } else {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "crash".to_string())
+        };
+        let key = format!("apport:{}", proc_name.to_ascii_lowercase());
+        if let Some(existing) = grouped.get_mut(&key) {
+            existing.count = existing.count.saturating_add(1);
+            existing.fault_count = existing.fault_count.saturating_add(1);
+            if mtime >= existing.timestamp_epoch {
+                existing.timestamp_epoch = mtime;
+                existing.report_path = Some(path);
+            }
+        } else {
+            let rec = recommend_for_log(LogEventKind::Crash, &proc_name, None, false, &[]);
+            grouped.insert(
+                key.clone(),
+                ErrorLogEntry {
+                    id: key,
+                    source: "Apport".to_string(),
+                    kind: LogEventKind::Crash,
+                    severity: AlertSeverity::Critical,
+                    process_name: proc_name,
+                    app_name: None,
+                    pid: None,
+                    count: 1,
+                    fault_count: 1,
+                    timestamp: mtime.to_string(),
+                    timestamp_epoch: mtime,
+                    report_path: Some(path),
+                    subsystem: None,
+                    message: format!("Crash report ({})", item.file_name().to_string_lossy()),
+                    recommendation: rec,
+                },
+            );
+        }
+    }
+    (scanned, grouped.into_values().collect())
+}
+
+#[cfg(windows)]
+fn scan_windows_crash_dumps(
+    home: &Path,
+    lookback_days: u64,
+    cancel: &AtomicBool,
+) -> (usize, Vec<ErrorLogEntry>) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cutoff = now.saturating_sub(lookback_days.saturating_mul(86_400));
+    let mut scanned = 0usize;
+    let mut grouped: HashMap<String, ErrorLogEntry> = HashMap::new();
+
+    let dumps_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData/Local"))
+        .join("CrashDumps");
+
+    if let Ok(rd) = fs::read_dir(&dumps_dir) {
+        for item in rd.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let path = item.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dmp"))
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if lookback_days > 0 && mtime > 0 && mtime < cutoff {
+                continue;
+            }
+            scanned += 1;
+            let file_name = item.file_name().to_string_lossy().into_owned();
+            let proc_name = file_name
+                .strip_suffix(".dmp")
+                .or_else(|| file_name.strip_suffix(".DMP"))
+                .unwrap_or(&file_name)
+                .rsplit_once('.')
+                .map(|(head, _pid)| head)
+                .unwrap_or(&file_name)
+                .to_string();
+            let key = format!("dump:{}", proc_name.to_ascii_lowercase());
+            if let Some(existing) = grouped.get_mut(&key) {
+                existing.count = existing.count.saturating_add(1);
+                existing.fault_count = existing.fault_count.saturating_add(1);
+                if mtime >= existing.timestamp_epoch {
+                    existing.timestamp_epoch = mtime;
+                    existing.report_path = Some(path);
+                }
+            } else {
+                let rec = recommend_for_log(LogEventKind::Crash, &proc_name, None, false, &[]);
+                grouped.insert(
+                    key.clone(),
+                    ErrorLogEntry {
+                        id: key,
+                        source: "CrashDumps".to_string(),
+                        kind: LogEventKind::Crash,
+                        severity: AlertSeverity::Critical,
+                        process_name: proc_name,
+                        app_name: None,
+                        pid: None,
+                        count: 1,
+                        fault_count: 1,
+                        timestamp: mtime.to_string(),
+                        timestamp_epoch: mtime,
+                        report_path: Some(path),
+                        subsystem: None,
+                        message: format!("Windows crash dump ({file_name})"),
+                        recommendation: rec,
+                    },
+                );
+            }
+        }
+    }
+
+    let wer_root = Path::new(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive");
+    if let Ok(rd) = fs::read_dir(wer_root) {
+        for item in rd.flatten().take(200) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let report = item.path().join("Report.wer");
+            if !report.is_file() {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&report) else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if lookback_days > 0 && mtime > 0 && mtime < cutoff {
+                continue;
+            }
+            scanned += 1;
+            let Ok(file) = File::open(&report) else {
+                continue;
+            };
+            let mut buf = Vec::with_capacity(2048);
+            if file.take(MAX_DIAG_READ_BYTES as u64).read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let mut app_name = String::new();
+            let mut ev_type = String::new();
+            for line in text.lines().take(120) {
+                if let Some(v) = line.strip_prefix("AppName=") {
+                    app_name = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("EventType=") {
+                    ev_type = v.trim().to_string();
+                }
+            }
+            if app_name.is_empty() {
+                continue;
+            }
+            let key = format!("wer:{}", app_name.to_ascii_lowercase());
+            if let Some(existing) = grouped.get_mut(&key) {
+                existing.count = existing.count.saturating_add(1);
+                existing.fault_count = existing.fault_count.saturating_add(1);
+            } else {
+                let rec = recommend_for_log(LogEventKind::Crash, &app_name, None, false, &[]);
+                grouped.insert(
+                    key.clone(),
+                    ErrorLogEntry {
+                        id: key,
+                        source: "WER".to_string(),
+                        kind: LogEventKind::Crash,
+                        severity: AlertSeverity::Critical,
+                        process_name: app_name,
+                        app_name: None,
+                        pid: None,
+                        count: 1,
+                        fault_count: 1,
+                        timestamp: mtime.to_string(),
+                        timestamp_epoch: mtime,
+                        report_path: Some(report),
+                        subsystem: (!ev_type.is_empty()).then_some(ev_type.clone()),
+                        message: if ev_type.is_empty() {
+                            "Windows Error Reporting crash".to_string()
+                        } else {
+                            format!("WER {ev_type}")
+                        },
+                        recommendation: rec,
+                    },
+                );
+            }
+        }
+    }
+
+    (scanned, grouped.into_values().collect())
 }
 
 fn format_rss(bytes: u64) -> String {
@@ -1195,55 +1823,91 @@ pub fn run_monitor(
         .unwrap_or(0);
     let mut warnings = Vec::new();
 
-    let total_ram_bytes = query_sysctl_u64("hw.memsize").unwrap_or(16 * GIB);
-    let cpu_cores = query_sysctl_u64("hw.ncpu").unwrap_or(8) as u32;
+    let (total_ram_bytes, cpu_cores) = system_ram_and_cores();
     let (mem_warn, mem_crit) = effective_mem_thresholds(config, total_ram_bytes);
 
     if cancel.load(Ordering::Relaxed) {
         return Err(CoreError::Cancelled);
     }
 
-    // 1. Sample live processes via `/bin/ps` and enrich paths via `libproc`.
-    let ps_out = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,uid=,state=,pcpu=,rss=,etime=,comm="])
-        .output()?;
-    if !ps_out.status.success() {
-        return Err(CoreError::Command(format!(
-            "ps exited with {}",
-            ps_out.status
-        )));
-    }
-    let pid_paths: FxHashMap<i32, PathBuf> = list_running_process_paths()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    // 1. Sample live processes via cross-platform `ocu_sys::process::sample_live_processes`.
+    let samples = sample_live_processes()?;
     let active_uid = current_uid();
     let self_pid = std::process::id() as i32;
-    let raw_procs = parse_ps_output(
-        &String::from_utf8_lossy(&ps_out.stdout),
-        &pid_paths,
-        total_ram_bytes,
-        active_uid,
-        self_pid,
-    );
+    let raw_procs: Vec<RawProcessInfo> = samples
+        .into_iter()
+        .map(|s| {
+            let memory_percent = if total_ram_bytes > 0 {
+                ((s.rss_bytes as f64 / total_ram_bytes as f64) * 100.0) as f32
+            } else {
+                0.0
+            };
+            let app_name = s
+                .exe_path
+                .as_deref()
+                .and_then(|p| extract_app_name(&p.to_string_lossy()))
+                .or_else(|| extract_app_name(&s.comm));
+            let name = s
+                .exe_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_basename(&s.comm));
+            let is_system_protected = is_protected_process(
+                s.pid,
+                s.uid,
+                active_uid,
+                self_pid,
+                &name,
+                s.exe_path.as_deref(),
+            );
+            RawProcessInfo {
+                pid: s.pid,
+                ppid: s.ppid,
+                uid: s.uid,
+                state: s.state,
+                cpu_percent: s.cpu_percent,
+                rss_bytes: s.rss_bytes,
+                memory_percent,
+                elapsed: s.elapsed,
+                name,
+                app_name,
+                executable_path: s.exe_path,
+                is_system_protected,
+            }
+        })
+        .collect();
     let total_processes_scanned = raw_procs.len();
 
     if cancel.load(Ordering::Relaxed) {
         return Err(CoreError::Cancelled);
     }
 
-    // 2. Scan user and system DiagnosticReports directories.
-    let diag_dirs = vec![
-        home.join("Library/Logs/DiagnosticReports"),
-        PathBuf::from("/Library/Logs/DiagnosticReports"),
-    ];
-    let (diag_reports_scanned, mut error_logs) = scan_diagnostic_reports_in_dirs(
-        &diag_dirs,
-        config.diag_lookback_days,
-        launch_agent_labels,
-        cancel,
-        &mut warnings,
-    );
+    // 2. Scan platform crash / diagnostic reports.
+    #[cfg(target_os = "macos")]
+    let (diag_reports_scanned, mut error_logs) = {
+        let diag_dirs = vec![
+            home.join("Library/Logs/DiagnosticReports"),
+            PathBuf::from("/Library/Logs/DiagnosticReports"),
+        ];
+        scan_diagnostic_reports_in_dirs(
+            &diag_dirs,
+            config.diag_lookback_days,
+            launch_agent_labels,
+            cancel,
+            &mut warnings,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let (diag_reports_scanned, mut error_logs) = {
+        let _ = (home, launch_agent_labels);
+        scan_linux_crash_files(Path::new("/var/crash"), config.diag_lookback_days, cancel)
+    };
+    #[cfg(windows)]
+    let (diag_reports_scanned, mut error_logs) = {
+        let _ = launch_agent_labels;
+        scan_windows_crash_dumps(home, config.diag_lookback_days, cancel)
+    };
 
     let mut crash_counts: FxHashMap<String, u64> = FxHashMap::default();
     for entry in &error_logs {
@@ -1258,50 +1922,114 @@ pub fn run_monitor(
         return Err(CoreError::Cancelled);
     }
 
-    // 3. Stream recent Unified Log error/fault bursts (optional).
+    // 3. Stream recent platform error/fault logs (optional).
     let mut unified_log_events_scanned = 0u64;
     let mut log_counts_by_pid: FxHashMap<i32, (u64, u64)> = FxHashMap::default();
     if config.include_unified_log {
-        let last_arg = format!("{}m", config.unified_log_minutes.max(1));
-        match Command::new("/usr/bin/log")
-            .args([
-                "show",
-                "--style",
-                "ndjson",
-                "--last",
-                &last_arg,
-                "--predicate",
-                "(messageType == 16 OR messageType == 17) AND processID > 0",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        #[cfg(target_os = "macos")]
         {
-            Ok(mut child) => {
-                if let Some(stdout) = child.stdout.take() {
-                    let (scanned, mut log_entries, counts) = parse_unified_log_ndjson(
-                        BufReader::new(stdout),
-                        config.unified_log_min_burst,
-                        MAX_UNIFIED_LOG_LINES,
-                        launch_agent_labels,
-                        cancel,
-                    );
+            let last_arg = format!("{}m", config.unified_log_minutes.max(1));
+            match Command::new("/usr/bin/log")
+                .args([
+                    "show",
+                    "--style",
+                    "ndjson",
+                    "--last",
+                    &last_arg,
+                    "--predicate",
+                    "(messageType == 16 OR messageType == 17) AND processID > 0",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    if let Some(stdout) = child.stdout.take() {
+                        let (scanned, mut log_entries, counts) = parse_unified_log_ndjson(
+                            BufReader::new(stdout),
+                            config.unified_log_min_burst,
+                            MAX_UNIFIED_LOG_LINES,
+                            launch_agent_labels,
+                            cancel,
+                        );
+                        unified_log_events_scanned = scanned;
+                        error_logs.append(&mut log_entries);
+                        log_counts_by_pid = counts;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(CoreError::Cancelled);
+                    }
+                    if unified_log_events_scanned >= MAX_UNIFIED_LOG_LINES as u64 {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                }
+                Err(err) => {
+                    warnings.push(format!("Unified log unavailable: {err}"));
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let since_arg = format!("{} minutes ago", config.unified_log_minutes.max(1));
+            match Command::new("journalctl")
+                .args(["-p", "err..emerg", "--since", &since_arg, "-o", "json", "--no-pager"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    if let Some(stdout) = child.stdout.take() {
+                        let (scanned, mut log_entries, counts) = parse_journalctl_ndjson(
+                            BufReader::new(stdout),
+                            config.unified_log_min_burst,
+                            MAX_UNIFIED_LOG_LINES,
+                            cancel,
+                        );
+                        unified_log_events_scanned = scanned;
+                        error_logs.append(&mut log_entries);
+                        log_counts_by_pid = counts;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(CoreError::Cancelled);
+                    }
+                    if unified_log_events_scanned >= MAX_UNIFIED_LOG_LINES as u64 {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                }
+                Err(err) => {
+                    warnings.push(format!("journalctl unavailable: {err}"));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let ms = (config.unified_log_minutes.max(1) as u64).saturating_mul(60_000);
+            let query = format!(
+                "*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= {ms}]]]"
+            );
+            match Command::new("wevtutil")
+                .args(["qe", "Application", "/q:", &query, "/c:500", "/rd:true", "/f:xml"])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let xml = String::from_utf8_lossy(&out.stdout);
+                    let (scanned, mut log_entries) =
+                        parse_wevtutil_xml(&xml, config.unified_log_min_burst);
                     unified_log_events_scanned = scanned;
                     error_logs.append(&mut log_entries);
-                    log_counts_by_pid = counts;
                 }
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(CoreError::Cancelled);
+                Ok(out) => {
+                    warnings.push(format!("wevtutil exited with {}", out.status));
                 }
-                if unified_log_events_scanned >= MAX_UNIFIED_LOG_LINES as u64 {
-                    let _ = child.kill();
+                Err(err) => {
+                    warnings.push(format!("Windows Event Log unavailable: {err}"));
                 }
-                let _ = child.wait();
-            }
-            Err(err) => {
-                warnings.push(format!("Unified log unavailable: {err}"));
             }
         }
     }
@@ -1315,7 +2043,12 @@ pub fn run_monitor(
         let total_errs = err_cnt.saturating_add(fault_cnt);
 
         let is_zombie = p.state.starts_with('Z');
+        #[cfg(target_os = "macos")]
         let is_hung = p.state.starts_with('U');
+        #[cfg(target_os = "linux")]
+        let is_hung = p.state.starts_with('D');
+        #[cfg(windows)]
+        let is_hung = false;
         let high_cpu = p.cpu_percent >= config.cpu_warn_pct;
         let high_mem = p.rss_bytes >= mem_warn;
         // Raise error-storm bar on protected macOS daemons so transient OS chatter doesn't drown
@@ -1485,73 +2218,57 @@ pub fn terminate_user_process(
 ) -> Result<String, CoreError> {
     let self_pid = std::process::id() as i32;
     let active_uid = current_uid();
-    if pid <= 1 || pid == self_pid {
+    #[cfg(unix)]
+    let bad_pid = pid <= 1 || pid == self_pid;
+    #[cfg(windows)]
+    let bad_pid = pid <= 4 || pid == self_pid;
+    if bad_pid {
         return Err(CoreError::Config(format!(
             "Refusing to terminate protected PID {pid}"
         )));
     }
 
-    let ps_out = Command::new("/bin/ps")
-        .args([
-            "-p",
-            &pid.to_string(),
-            "-o",
-            "pid=,ppid=,uid=,state=,pcpu=,rss=,etime=,comm=",
-        ])
-        .output()?;
-    if !ps_out.status.success() {
+    let samples = sample_live_processes()?;
+    let Some(sample) = samples.into_iter().find(|p| p.pid == pid) else {
         return Err(CoreError::Command(format!(
             "Process {pid} is no longer running"
         )));
-    }
-    let pid_paths: FxHashMap<i32, PathBuf> = list_running_process_paths()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let parsed = parse_ps_output(
-        &String::from_utf8_lossy(&ps_out.stdout),
-        &pid_paths,
-        16 * GIB,
+    };
+    let name = sample
+        .exe_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_basename(&sample.comm));
+    let protected = is_protected_process(
+        sample.pid,
+        sample.uid,
         active_uid,
         self_pid,
+        &name,
+        sample.exe_path.as_deref(),
     );
-    let Some(live) = parsed.into_iter().find(|p| p.pid == pid) else {
-        return Err(CoreError::Command(format!(
-            "Process {pid} exited before signal could be sent"
-        )));
-    };
-    if !live.name.eq_ignore_ascii_case(expected_name.trim()) {
+    if !name.eq_ignore_ascii_case(expected_name.trim()) {
         return Err(CoreError::Config(format!(
-            "PID {pid} changed identity (expected '{expected_name}', found '{}')",
-            live.name
+            "PID {pid} changed identity (expected '{expected_name}', found '{name}')"
         )));
     }
-    if live.is_system_protected {
+    if protected {
         return Err(CoreError::Config(format!(
-            "Refusing to terminate protected process '{}' (PID {pid})",
-            live.name
+            "Refusing to terminate protected process '{name}' (PID {pid})"
         )));
     }
-    if live.state.starts_with('Z') {
+    if sample.state.starts_with('Z') {
         return Err(CoreError::Config(format!(
-            "Process '{}' (PID {pid}) is already a zombie (state {}); restart parent PID {} instead",
-            live.name, live.state, live.ppid
+            "Process '{name}' (PID {pid}) is already a zombie (state {}); restart parent PID {} instead",
+            sample.state, sample.ppid
         )));
     }
 
-    let sig = if force { "-KILL" } else { "-TERM" };
-    let status = Command::new("/bin/kill")
-        .args([sig, &pid.to_string()])
-        .status()?;
-    if !status.success() {
-        return Err(CoreError::Command(format!(
-            "kill {sig} {pid} exited with {status}"
-        )));
-    }
+    send_process_signal(pid, force)?;
     Ok(format!(
-        "Sent {} to {} (PID {pid})",
-        if force { "SIGKILL" } else { "SIGTERM" },
-        live.name
+        "Sent {} to {name} (PID {pid})",
+        if force { "SIGKILL" } else { "SIGTERM" }
     ))
 }
 
@@ -1740,6 +2457,7 @@ Writes: 2147 MB dirtied
     }
 
     #[test]
+    #[cfg(unix)]
     fn test_terminate_user_process_verifies_name_and_terminates_own_child() {
         struct ChildGuard(Option<std::process::Child>);
         impl Drop for ChildGuard {
@@ -1751,7 +2469,7 @@ Writes: 2147 MB dirtied
             }
         }
 
-        let child = Command::new("/bin/sleep")
+        let child = Command::new("sleep")
             .arg("60")
             .spawn()
             .expect("spawn sleep");
@@ -1773,5 +2491,45 @@ Writes: 2147 MB dirtied
         terminate_user_process(pid, "sleep", false).expect("terminate sleep child");
         let status = guard.0.take().unwrap().wait().expect("reap sleep child");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn test_parse_journalctl_ndjson() {
+        let mut lines = String::new();
+        for i in 0..12 {
+            lines.push_str(&format!(
+                r#"{{"PRIORITY":"3","_COMM":"myworker","_EXE":"/usr/bin/myworker","_PID":"4242","_SYSTEMD_UNIT":"myworker.service","__REALTIME_TIMESTAMP":"1766860800000000","MESSAGE":"boom {i}"}}"#
+            ));
+            lines.push('\n');
+        }
+        lines.push_str(
+            r#"{"PRIORITY":"2","_COMM":"critapp","_EXE":"/opt/critapp","_PID":"5000","__REALTIME_TIMESTAMP":"1766860900000000","MESSAGE":"fatal"}"#,
+        );
+        lines.push('\n');
+        let cancel = AtomicBool::new(false);
+        let (scanned, entries, counts) =
+            parse_journalctl_ndjson(Cursor::new(lines.as_bytes()), 10, 500, &cancel);
+        assert_eq!(scanned, 13);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(counts.get(&4242).copied(), Some((12, 0)));
+        assert_eq!(counts.get(&5000).copied(), Some((0, 1)));
+    }
+
+    #[test]
+    fn test_parse_wevtutil_xml() {
+        let mut xml = String::new();
+        for i in 0..10 {
+            xml.push_str(&format!(
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='AppErr'/><Level>2</Level><TimeCreated SystemTime='2026-12-27T12:00:00.000Z'/></System><EventData><Data>Error {i}</Data></EventData></Event>"
+            ));
+        }
+        xml.push_str(
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='CritSvc'/><Level>1</Level><TimeCreated SystemTime='2026-12-27T12:01:00.000Z'/></System><EventData><Data>Crash</Data></EventData></Event>",
+        );
+        let (scanned, entries) = parse_wevtutil_xml(&xml, 10);
+        assert_eq!(scanned, 11);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.process_name == "AppErr" && e.count == 10));
+        assert!(entries.iter().any(|e| e.process_name == "CritSvc" && e.fault_count == 1));
     }
 }

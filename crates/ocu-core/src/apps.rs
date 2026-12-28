@@ -12,25 +12,28 @@
 
 use crate::CoreError;
 use crate::rules::VerifiedRootCache;
+#[cfg(target_os = "macos")]
 use crate::scanner::{run_in_scan_pool, scan_subtree_summary_beneath, with_tls_bulk_buf};
 use ocu_safety::{
-    AllowlistScope, BlockedReason, CanonicalPath, DeleteMode, DeleteScope, DeletionPermit,
-    PolicyRoots, RelativeNoDotDot, RunningProcessSnapshot, SafetyError, SafetyGate, SafetyTier,
-    ScanEntry, VerifiedRootDir, app_bundle_stem, is_app_bundle_root, normalize_component,
-    normalize_policy_key,
+    AllowlistScope, BlockedReason, DeleteMode, DeleteScope, DeletionPermit, PolicyRoots,
+    RelativeNoDotDot, RunningProcessSnapshot, SafetyError, SafetyGate, SafetyTier, ScanEntry,
+    app_bundle_stem, normalize_component, normalize_policy_key,
 };
+#[cfg(target_os = "macos")]
+use ocu_safety::{CanonicalPath, VerifiedRootDir, is_app_bundle_root};
 use ocu_sys::bulk::{BulkAttrBuffer, read_dir_bulk};
 use ocu_sys::constants::{DIR_MNTSTATUS_MNTPOINT, DIR_MNTSTATUS_TRIGGER};
-use ocu_sys::fs_ops::{
-    current_uid, fstat_fd_realdev, fstatat_realdev, lstat_realdev, open_dir_nofollow_any,
-    openat_dir_beneath, openat_file_nocache_nofollow,
-};
+use ocu_sys::fs_ops::{lstat_realdev, open_dir_nofollow_any, openat_dir_beneath};
+#[cfg(target_os = "macos")]
+use ocu_sys::fs_ops::{current_uid, fstat_fd_realdev, fstatat_realdev, openat_file_nocache_nofollow};
+#[cfg(target_os = "macos")]
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -121,6 +124,7 @@ pub struct OrphanEntry {
 }
 
 /// Generic short app words that must NEVER be matched loosely against `Application Support`/`Caches`.
+#[cfg(target_os = "macos")]
 const GENERIC_APP_NAMES: &[&str] = &[
     "app", "mac", "pro", "lite", "free", "beta", "dev", "helper", "client", "server", "agent",
     "service", "launcher", "updater", "installer", "uninstaller", "setup", "manager", "player",
@@ -130,6 +134,7 @@ const GENERIC_APP_NAMES: &[&str] = &[
 
 /// Conservative allowlist of known CLI tools, dev toolchains, runtimes, and system-adjacent
 /// vendors that frequently leave entries in `~/Library/*` without having an `.app` bundle.
+#[cfg(target_os = "macos")]
 const KNOWN_CLI_AND_DEV_ALLOWLIST: &[&str] = &[
     "homebrew",
     "brew",
@@ -234,18 +239,25 @@ const KNOWN_CLI_AND_DEV_ALLOWLIST: &[&str] = &[
 /// Enrich a [`RunningProcessSnapshot`] with binary-plist `CFBundleIdentifier`s parsed via the
 /// `plist` crate (closing the XML-only gap in `ocu-safety`).
 pub fn enrich_running_processes(procs: &mut RunningProcessSnapshot, apps: &[InstalledApp]) {
-    let running_bundles: Vec<PathBuf> = procs.running_bundle_paths().to_vec();
-    for app in apps {
-        if app.is_running && !app.bundle_id.is_empty() {
-            procs.register_bundle_id(&app.bundle_id);
+    #[cfg(target_os = "macos")]
+    {
+        let running_bundles: Vec<PathBuf> = procs.running_bundle_paths().to_vec();
+        for app in apps {
+            if app.is_running && !app.bundle_id.is_empty() {
+                procs.register_bundle_id(&app.bundle_id);
+            }
+        }
+        for bundle_path in running_bundles {
+            if let Some(info) = read_app_info_plist(&bundle_path)
+                && !info.bundle_id.is_empty()
+            {
+                procs.register_bundle_id(&info.bundle_id);
+            }
         }
     }
-    for bundle_path in running_bundles {
-        if let Some(info) = read_app_info_plist(&bundle_path)
-            && !info.bundle_id.is_empty()
-        {
-            procs.register_bundle_id(&info.bundle_id);
-        }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (procs, apps);
     }
 }
 
@@ -281,12 +293,23 @@ pub fn index_installed_apps_with_options(
     measure_sizes: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<InstalledApp>, CoreError> {
-    let app_dirs = vec![
-        PathBuf::from("/Applications"),
-        roots.home().join("Applications"),
-        PathBuf::from("/System/Applications"),
-    ];
-    index_installed_apps_in_dirs_with_options(&app_dirs, roots, procs, measure_sizes, cancel)
+    #[cfg(target_os = "macos")]
+    {
+        let app_dirs = vec![
+            PathBuf::from("/Applications"),
+            roots.home().join("Applications"),
+            PathBuf::from("/System/Applications"),
+        ];
+        index_installed_apps_in_dirs_with_options(&app_dirs, roots, procs, measure_sizes, cancel)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::apps_linux::index_installed_apps_linux(roots, procs, measure_sizes, cancel)
+    }
+    #[cfg(windows)]
+    {
+        crate::apps_windows::index_installed_apps_windows(roots, procs, measure_sizes, cancel)
+    }
 }
 
 /// Index `.app` bundles inside explicit search directories (depth `<= 2`) with `measure_sizes = false`.
@@ -308,6 +331,28 @@ pub fn index_installed_apps_in_dirs_with_options(
     measure_sizes: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<InstalledApp>, CoreError> {
+    #[cfg(target_os = "linux")]
+    {
+        return crate::apps_linux::index_installed_apps_in_dirs_linux(
+            app_dirs,
+            roots,
+            procs,
+            measure_sizes,
+            cancel,
+        );
+    }
+    #[cfg(windows)]
+    {
+        let _ = app_dirs;
+        return crate::apps_windows::index_installed_apps_windows(
+            roots,
+            procs,
+            measure_sizes,
+            cancel,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
     let mut discovered_bundles: Vec<PathBuf> = Vec::new();
     let mut seen_keys: FxHashSet<String> = FxHashSet::default();
 
@@ -344,8 +389,10 @@ pub fn index_installed_apps_in_dirs_with_options(
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(out)
+    }
 }
 
+#[cfg(target_os = "macos")]
 fn discover_apps_in_dir(
     dir: &Path,
     depth: usize,
@@ -360,7 +407,7 @@ fn discover_apps_in_dir(
     let Ok(dirfd) = open_dir_nofollow_any(dir) else {
         return Ok(());
     };
-    let Ok(dir_canon) = CanonicalPath::from_open_fd(dirfd.as_fd()) else {
+    let Ok(dir_canon) = CanonicalPath::from_open_fd(dirfd.as_handle()) else {
         return Ok(());
     };
 
@@ -370,7 +417,7 @@ fn discover_apps_in_dir(
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::Cancelled);
         }
-        let n = match read_dir_bulk(dirfd.as_fd(), &mut buf, |e| {
+        let n = match read_dir_bulk(dirfd.as_handle(), &mut buf, |e| {
             if e.entry_error.is_some() || !e.is_dir() || e.is_dataless() || e.is_sync_root() {
                 return;
             }
@@ -401,6 +448,7 @@ fn discover_apps_in_dir(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 struct ParsedInfoPlist {
     name: Option<String>,
     display_name: Option<String>,
@@ -410,9 +458,10 @@ struct ParsedInfoPlist {
     team_id: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
 fn read_app_info_plist(bundle_path: &Path) -> Option<ParsedInfoPlist> {
     let contents_fd = open_dir_nofollow_any(&bundle_path.join("Contents")).ok()?;
-    let file = openat_file_nocache_nofollow(contents_fd.as_fd(), Path::new("Info.plist").as_os_str())
+    let file = openat_file_nocache_nofollow(contents_fd.as_handle(), Path::new("Info.plist").as_os_str())
         .ok()?;
     let val = plist::Value::from_reader(BufReader::new(file)).ok()?;
     let dict = val.as_dictionary()?;
@@ -447,6 +496,7 @@ fn read_app_info_plist(bundle_path: &Path) -> Option<ParsedInfoPlist> {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn inspect_app_bundle(
     bundle_path: &Path,
     roots: &PolicyRoots,
@@ -531,6 +581,7 @@ fn inspect_app_bundle(
 
 /// Shallow (non-recursive) inspection of nested helper bundles, XPC services, LaunchServices
 /// helper plists, JetBrains JCEF helpers, and signed Mach-O helpers inside `Contents/Library`.
+#[cfg(target_os = "macos")]
 fn collect_nested_helper_bundle_ids(bundle_path: &Path, main_bundle_id: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     let mut seen: FxHashSet<String> = FxHashSet::default();
@@ -615,7 +666,7 @@ fn collect_nested_helper_bundle_ids(bundle_path: &Path, main_bundle_id: &str) ->
                     push_id(file_name.trim_end_matches(".plist"));
                 }
                 if let Ok(file) =
-                    openat_file_nocache_nofollow(ls_fd.as_fd(), Path::new(&file_name).as_os_str())
+                    openat_file_nocache_nofollow(ls_fd.as_handle(), Path::new(&file_name).as_os_str())
                     && let Ok(val) = plist::Value::from_reader(BufReader::new(file))
                     && let Some(lbl) = val
                         .as_dictionary()
@@ -647,13 +698,14 @@ fn collect_nested_helper_bundle_ids(bundle_path: &Path, main_bundle_id: &str) ->
     ids
 }
 
+#[cfg(target_os = "macos")]
 fn list_dir_entries_shallow(dir: &Path, want_dirs: bool, want_files: bool) -> Vec<String> {
     let Ok(fd) = open_dir_nofollow_any(dir) else {
         return Vec::new();
     };
     let mut names = Vec::new();
     with_tls_bulk_buf(|buf| {
-        while let Ok(n) = read_dir_bulk(fd.as_fd(), buf, |e| {
+        while let Ok(n) = read_dir_bulk(fd.as_handle(), buf, |e| {
             if e.entry_error.is_some() || e.is_dataless() || e.is_symlink() {
                 return;
             }
@@ -670,6 +722,7 @@ fn list_dir_entries_shallow(dir: &Path, want_dirs: bool, want_files: bool) -> Ve
     names
 }
 
+#[cfg(target_os = "macos")]
 fn read_nested_bundle_id(bundle_path: &Path) -> Option<String> {
     if let Some(info) = read_app_info_plist(bundle_path)
         && !info.bundle_id.is_empty()
@@ -679,7 +732,7 @@ fn read_nested_bundle_id(bundle_path: &Path) -> Option<String> {
     // Flat bundles (e.g. some `.xpc`/`.appex` or iOS-style bundles) may place Info.plist at root.
     let dir_fd = open_dir_nofollow_any(bundle_path).ok()?;
     let file =
-        openat_file_nocache_nofollow(dir_fd.as_fd(), Path::new("Info.plist").as_os_str()).ok()?;
+        openat_file_nocache_nofollow(dir_fd.as_handle(), Path::new("Info.plist").as_os_str()).ok()?;
     let val = plist::Value::from_reader(BufReader::new(file)).ok()?;
     val.as_dictionary()?
         .get("CFBundleIdentifier")
@@ -688,6 +741,7 @@ fn read_nested_bundle_id(bundle_path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(target_os = "macos")]
 fn should_skip_non_macho_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with('.')
@@ -705,6 +759,7 @@ fn should_skip_non_macho_filename(name: &str) -> bool {
 /// 1. Parse `Contents/embedded.provisionprofile` XML payload if present.
 /// 2. Parse the main Mach-O binary's `LC_CODE_SIGNATURE` -> `CSSLOT_CODEDIRECTORY` -> `teamOffset`.
 /// 3. Fallback to `codesign -d --verbose=2` ONLY if `Contents/_CodeSignature` exists and steps 1-2 returned `None`.
+#[cfg(target_os = "macos")]
 fn extract_team_id_fast(bundle_path: &Path, executable: Option<&str>) -> Option<String> {
     if let Some(tid) = extract_team_id_from_provisionprofile(bundle_path) {
         return Some(tid);
@@ -720,10 +775,11 @@ fn extract_team_id_fast(bundle_path: &Path, executable: Option<&str>) -> Option<
     None
 }
 
+#[cfg(target_os = "macos")]
 fn extract_team_id_from_provisionprofile(bundle_path: &Path) -> Option<String> {
     let contents_fd = open_dir_nofollow_any(&bundle_path.join("Contents")).ok()?;
     let mut file = openat_file_nocache_nofollow(
-        contents_fd.as_fd(),
+        contents_fd.as_handle(),
         Path::new("embedded.provisionprofile").as_os_str(),
     )
     .ok()?;
@@ -739,6 +795,7 @@ fn extract_team_id_from_provisionprofile(bundle_path: &Path) -> Option<String> {
     is_valid_team_id(candidate).then(|| candidate.to_string())
 }
 
+#[cfg(target_os = "macos")]
 struct MachoCodeSignInfo {
     identifier: Option<String>,
     team_id: Option<String>,
@@ -747,15 +804,17 @@ struct MachoCodeSignInfo {
 /// Pure safe Rust parser for Darwin Mach-O `LC_CODE_SIGNATURE` -> `CS_CodeDirectory`
 /// extracting both `identOffset` (code-signing identifier) and `teamOffset` (Apple Team ID).
 /// Handles thin 64-bit, thin 32-bit, Fat 32-bit (`0xcafebabe`), and Fat 64-bit (`0xcafebabf`).
+#[cfg(target_os = "macos")]
 fn extract_team_id_from_macho(exe_path: &Path) -> Option<String> {
     extract_macho_codesign_info(exe_path)?.team_id
 }
 
+#[cfg(target_os = "macos")]
 fn extract_macho_codesign_info(exe_path: &Path) -> Option<MachoCodeSignInfo> {
     let parent = exe_path.parent()?;
     let name = exe_path.file_name()?;
     let parent_fd = open_dir_nofollow_any(parent).ok()?;
-    let mut file = openat_file_nocache_nofollow(parent_fd.as_fd(), name).ok()?;
+    let mut file = openat_file_nocache_nofollow(parent_fd.as_handle(), name).ok()?;
 
     let mut head = [0u8; 64];
     file.read_exact(&mut head).ok()?;
@@ -911,6 +970,7 @@ fn extract_macho_codesign_info(exe_path: &Path) -> Option<MachoCodeSignInfo> {
     None
 }
 
+#[cfg(target_os = "macos")]
 fn extract_team_id_via_codesign(bundle_path: &Path) -> Option<String> {
     let out = Command::new("/usr/bin/codesign")
         .arg("-d")
@@ -930,6 +990,7 @@ fn extract_team_id_via_codesign(bundle_path: &Path) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "macos")]
 fn is_valid_team_id(s: &str) -> bool {
     let len = s.len();
     (8..=12).contains(&len) && s.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -945,6 +1006,33 @@ fn is_valid_team_id(s: &str) -> bool {
 /// - When `reset_only == true`, omits the `.app` bundle itself so only state/caches/preferences
 ///   are targeted.
 pub fn find_app_footprint(
+    app: &InstalledApp,
+    all_apps: &[InstalledApp],
+    roots: &PolicyRoots,
+    gate: &SafetyGate,
+    reset_only: bool,
+    cancel: &AtomicBool,
+) -> Result<AppFootprint, CoreError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = all_apps;
+        return crate::apps_linux::find_app_footprint_linux(app, roots, gate, reset_only, cancel);
+    }
+    #[cfg(windows)]
+    {
+        let _ = all_apps;
+        return crate::apps_windows::find_app_footprint_windows(
+            app, roots, gate, reset_only, cancel,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        find_app_footprint_macos(app, all_apps, roots, gate, reset_only, cancel)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_app_footprint_macos(
     app: &InstalledApp,
     all_apps: &[InstalledApp],
     roots: &PolicyRoots,
@@ -1222,6 +1310,7 @@ pub fn find_app_footprint(
     })
 }
 
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn scan_footprint_location(
     app: &InstalledApp,
@@ -1257,7 +1346,7 @@ fn scan_footprint_location(
 
     let dirfd = match (&verified_root, &raw_fd) {
         (Some(r), _) => r.as_fd(),
-        (None, Some(fd)) => fd.as_fd(),
+        (None, Some(fd)) => fd.as_handle(),
         (None, None) => return Ok(()),
     };
     let dir_canonical = match &verified_root {
@@ -1456,6 +1545,19 @@ pub fn authorize_footprint_item<'a>(
 ///
 /// MUST ONLY be called when applying an uninstall/cleanup (NEVER during `--dry-run`).
 pub fn unload_user_launch_agent(plist_path: &Path) -> Result<(), CoreError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = plist_path;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unload_user_launch_agent_macos(plist_path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unload_user_launch_agent_macos(plist_path: &Path) -> Result<(), CoreError> {
     let Some(name) = plist_path.file_name().and_then(|n| n.to_str()) else {
         return Err(CoreError::Command(format!(
             "invalid LaunchAgent plist path: {plist_path:?}"
@@ -1503,6 +1605,28 @@ pub fn unload_user_launch_agent(plist_path: &Path) -> Result<(), CoreError> {
 ///   currently running processes, known CLI/dev tool footprints, and `open-clean-up` itself.
 /// - Always classifies returned items as [`SafetyTier::Risky`].
 pub fn find_orphans(
+    all_apps: &[InstalledApp],
+    roots: &PolicyRoots,
+    gate: &SafetyGate,
+    procs: &RunningProcessSnapshot,
+    cancel: &AtomicBool,
+) -> Result<Vec<OrphanEntry>, CoreError> {
+    #[cfg(target_os = "linux")]
+    {
+        return crate::apps_linux::find_orphans_linux(all_apps, roots, gate, procs, cancel);
+    }
+    #[cfg(windows)]
+    {
+        return crate::apps_windows::find_orphans_windows(all_apps, roots, gate, procs, cancel);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        find_orphans_macos(all_apps, roots, gate, procs, cancel)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_orphans_macos(
     all_apps: &[InstalledApp],
     roots: &PolicyRoots,
     gate: &SafetyGate,
@@ -1579,6 +1703,7 @@ pub fn find_orphans(
     Ok(orphans)
 }
 
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn scan_orphan_location(
     dir_path: &Path,
@@ -1610,7 +1735,7 @@ fn scan_orphan_location(
 
     let dirfd = match (&verified_root, &raw_fd) {
         (Some(r), _) => r.as_fd(),
-        (None, Some(fd)) => fd.as_fd(),
+        (None, Some(fd)) => fd.as_handle(),
         (None, None) => return Ok(()),
     };
     let dir_canonical = match &verified_root {
@@ -1803,12 +1928,14 @@ pub fn authorize_orphan<'a>(
 // Internal helpers: matching, ref-counting, read-only sizing
 // =============================================================================
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GroupContainerMatch {
     ByTeamId,
     ByBundleId,
 }
 
+#[cfg(target_os = "macos")]
 struct AppMatcher {
     bundle_id_norm: Option<String>,
     unshared_helper_ids_norm: Vec<String>,
@@ -1816,6 +1943,7 @@ struct AppMatcher {
     exact_names: Vec<String>,
 }
 
+#[cfg(target_os = "macos")]
 impl AppMatcher {
     fn from_app(app: &InstalledApp, all_apps: &[InstalledApp]) -> Self {
         let bundle_id_norm = if app.bundle_id.trim().is_empty() {
@@ -1927,6 +2055,7 @@ impl AppMatcher {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn count_other_apps_sharing_team_id(app: &InstalledApp, all_apps: &[InstalledApp]) -> usize {
     let Some(tid) = app.team_id.as_deref().map(normalize_component) else {
         return 0;
@@ -1953,6 +2082,7 @@ fn count_other_apps_sharing_team_id(app: &InstalledApp, all_apps: &[InstalledApp
         .count()
 }
 
+#[cfg(target_os = "macos")]
 struct InstalledIndex {
     bundle_ids: FxHashSet<String>,
     bundle_id_list: Vec<String>,
@@ -1960,6 +2090,7 @@ struct InstalledIndex {
     team_ids: FxHashSet<String>,
 }
 
+#[cfg(target_os = "macos")]
 impl InstalledIndex {
     fn from_apps(apps: &[InstalledApp]) -> Self {
         let mut bundle_ids = FxHashSet::default();
@@ -2037,6 +2168,7 @@ impl InstalledIndex {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn extract_reverse_dns_identifier(name: &str) -> Option<String> {
     let mut norm = normalize_component(name.trim());
     if norm.is_empty() || norm.starts_with('.') || norm.contains(' ') {
@@ -2078,6 +2210,7 @@ fn extract_reverse_dns_identifier(name: &str) -> Option<String> {
     Some(norm)
 }
 
+#[cfg(target_os = "macos")]
 fn is_never_touch_entry(norm: &str) -> bool {
     norm.starts_with("com.apple.")
         || norm.starts_with("group.com.apple.")
@@ -2097,6 +2230,7 @@ fn is_never_touch_entry(norm: &str) -> bool {
         || norm == "systemsoundserverd"
 }
 
+#[cfg(target_os = "macos")]
 fn is_known_cli_or_dev_identifier(ident: &str) -> bool {
     for &entry in KNOWN_CLI_AND_DEV_ALLOWLIST {
         if ident == entry
@@ -2112,6 +2246,7 @@ fn is_known_cli_or_dev_identifier(ident: &str) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
 fn is_identifier_running(ident: &str, procs: &RunningProcessSnapshot) -> bool {
     if procs.is_bundle_id_running(ident) || procs.is_process_name_running(ident) {
         return true;
@@ -2125,6 +2260,7 @@ fn is_identifier_running(ident: &str, procs: &RunningProcessSnapshot) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
 fn is_extra_protected(target: &CanonicalPath, roots: &PolicyRoots) -> bool {
     let key = target.policy_key();
     roots.extra_protected().iter().any(|p| {
@@ -2135,7 +2271,7 @@ fn is_extra_protected(target: &CanonicalPath, roots: &PolicyRoots) -> bool {
 
 /// Safe read-only APFS directory sizer for `.app` bundles and `HardDenylist`-blocked directories
 /// (never opens symlinks, never crosses mounts, never materializes dataless files, dedups hardlinks).
-fn measure_dir_readonly(path: &Path, expected_real_dev: i32, cancel: &AtomicBool) -> (u64, u64, u64) {
+pub(crate) fn measure_dir_readonly(path: &Path, expected_real_dev: i32, cancel: &AtomicBool) -> (u64, u64, u64) {
     let Ok(root_fd) = open_dir_nofollow_any(path) else {
         return (0, 0, 0);
     };
@@ -2153,14 +2289,14 @@ fn measure_dir_readonly(path: &Path, expected_real_dev: i32, cancel: &AtomicBool
         let sub_fd_owned = if rel.as_os_str().is_empty() {
             None
         } else {
-            match openat_dir_beneath(root_fd.as_fd(), &rel) {
+            match openat_dir_beneath(root_fd.as_handle(), &rel) {
                 Ok(fd) => Some(fd),
                 Err(_) => continue,
             }
         };
         let cur_fd = sub_fd_owned
             .as_ref()
-            .map_or_else(|| root_fd.as_fd(), |f| f.as_fd());
+            .map_or_else(|| root_fd.as_handle(), |f| f.as_handle());
 
         while let Ok(n) = read_dir_bulk(cur_fd, &mut buf, |e| {
             if e.entry_error.is_some()

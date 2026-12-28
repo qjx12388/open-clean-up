@@ -10,6 +10,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -40,6 +41,7 @@ impl SyntheticApfsFixture {
             if d % 20 == 0 && files_per_dir > 0 {
                 let src = dir.join("file_000.dat");
                 let _ = fs::hard_link(&src, dir.join("hardlink_000.dat"));
+                #[cfg(unix)]
                 let _ = symlink(&src, dir.join("symlink_000.dat"));
             }
         }

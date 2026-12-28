@@ -19,8 +19,8 @@ use ocu_sys::MacOsCaps;
 use ocu_sys::bulk::{ObjType, read_dir_bulk};
 use ocu_sys::constants::UF_DATAVAULT;
 use ocu_sys::fs_ops::{
-    fchmodat_user_write, fstat_fd_realdev, fstatat_realdev, fstatfs_info, openat_dir_beneath,
-    p_core_count, unlinkat_safe,
+    DirHandle, DirHandleRef, fchmodat_user_write, fstat_fd_realdev, fstatat_realdev, fstatfs_info,
+    openat_dir_beneath, p_core_count, unlinkat_safe,
 };
 use ocu_sys::process::has_open_fd_for_uid;
 use ocu_sys::snapshots::list_apfs_local_snapshots;
@@ -28,7 +28,6 @@ use ocu_sys::trash::volume_available_important_bytes;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,8 +35,6 @@ use std::time::Instant;
 
 const ERRNO_EPERM: i32 = 1;
 const ERRNO_EACCES: i32 = 13;
-const ERRNO_EBUSY: i32 = 16;
-const ERRNO_ENOENT: i32 = 2;
 
 /// Deletion execution strategy for [`execute_targets`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,7 +485,7 @@ fn permanent_remove_dir_tree(
         .map_err(|e| BlockedReason::ToctouSymlinkOrEscape(e.to_string()))?;
 
     let opened_st =
-        fstat_fd_realdev(dir_fd.as_fd()).map_err(|e| BlockedReason::IoFailed(e.to_string()))?;
+        fstat_fd_realdev(dir_fd.as_handle()).map_err(|e| BlockedReason::IoFailed(e.to_string()))?;
     if opened_st.real_dev != vp.verified_stat().real_dev
         || opened_st.ino != vp.verified_stat().ino
         || opened_st.gen_count != vp.verified_stat().gen_count
@@ -534,7 +531,7 @@ fn permanent_remove_dir_tree(
 }
 
 fn empty_dir_recursive(
-    dir_fd: OwnedFd,
+    dir_fd: DirHandle,
     dir_canon: CanonicalPath,
     permit: &DeletionPermit<'_>,
     chmod_readonly: bool,
@@ -559,7 +556,7 @@ fn empty_dir_recursive(
             if cancel.load(Ordering::Relaxed) {
                 return Err(BlockedReason::IoFailed("cancelled".to_string()));
             }
-            let n = read_dir_bulk(dir_fd.as_fd(), buf, |entry| {
+            let n = read_dir_bulk(dir_fd.as_handle(), buf, |entry| {
                 if blocked_nested.is_some() || entry.entry_error.is_some() {
                     return;
                 }
@@ -668,9 +665,9 @@ fn empty_dir_recursive(
             return Err(BlockedReason::IoFailed("cancelled".to_string()));
         }
         // Open and verify identity BEFORE any `fchmodat` (which increments APFS `gen_count`).
-        let child_fd = openat_dir_beneath(dir_fd.as_fd(), Path::new(&name))
+        let child_fd = openat_dir_beneath(dir_fd.as_handle(), Path::new(&name))
             .map_err(|e| BlockedReason::ToctouSymlinkOrEscape(e.to_string()))?;
-        let st = fstat_fd_realdev(child_fd.as_fd())
+        let st = fstat_fd_realdev(child_fd.as_handle())
             .map_err(|e| BlockedReason::IoFailed(e.to_string()))?;
         if st.real_dev != exp_rdev
             || st.ino != exp_ino
@@ -680,7 +677,7 @@ fn empty_dir_recursive(
             return Err(BlockedReason::ToctouInodeMismatch);
         }
         if chmod_readonly {
-            let _ = fchmodat_user_write(dir_fd.as_fd(), &name, true);
+            let _ = fchmodat_user_write(dir_fd.as_handle(), &name, true);
         }
 
         reclaimed = reclaimed.saturating_add(empty_dir_recursive(
@@ -694,7 +691,7 @@ fn empty_dir_recursive(
 
         // Remove the emptied child directory.
         unlink_with_optional_chmod(
-            dir_fd.as_fd(),
+            dir_fd.as_handle(),
             &name,
             true,
             false,
@@ -717,7 +714,7 @@ fn empty_dir_recursive(
         }
         let require_unique = !allow_nlink_gt1;
         unlink_with_optional_chmod(
-            dir_fd.as_fd(),
+            dir_fd.as_handle(),
             &name,
             false,
             require_unique,
@@ -731,7 +728,7 @@ fn empty_dir_recursive(
 }
 
 fn unlink_with_optional_chmod(
-    dirfd: std::os::fd::BorrowedFd<'_>,
+    dirfd: DirHandleRef<'_>,
     name: &std::ffi::OsStr,
     is_dir: bool,
     require_unique: bool,
@@ -740,18 +737,21 @@ fn unlink_with_optional_chmod(
 ) -> Result<(), BlockedReason> {
     match unlinkat_safe(dirfd, name, is_dir, require_unique, reject_busy) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(ERRNO_ENOENT) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(ERRNO_EBUSY) => Err(BlockedReason::FileBusyOpenFd),
+        Err(e) if e.is_not_found() => Ok(()),
+        Err(e) if e.is_busy() => Err(BlockedReason::FileBusyOpenFd),
         Err(e)
             if chmod_readonly
-                && matches!(e.raw_os_error(), Some(ERRNO_EACCES) | Some(ERRNO_EPERM)) =>
+                && (e.is_permission_denied()
+                    || matches!(e.raw_os_error(), Some(ERRNO_EACCES) | Some(ERRNO_EPERM))) =>
         {
             let _ = fchmodat_user_write(dirfd, name, is_dir);
             unlinkat_safe(dirfd, name, is_dir, require_unique, reject_busy).map_err(|e2| {
-                match e2.raw_os_error() {
-                    Some(ERRNO_EBUSY) => BlockedReason::FileBusyOpenFd,
-                    Some(ERRNO_ENOENT) => BlockedReason::EntryVanished,
-                    _ => BlockedReason::IoFailed(e2.to_string()),
+                if e2.is_busy() {
+                    BlockedReason::FileBusyOpenFd
+                } else if e2.is_not_found() {
+                    BlockedReason::EntryVanished
+                } else {
+                    BlockedReason::IoFailed(e2.to_string())
                 }
             })
         }
@@ -836,7 +836,7 @@ fn make_audit_record(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::scanner::scan_dir_entries_for_target;
