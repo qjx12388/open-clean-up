@@ -1,20 +1,36 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Español](README.es.md)
 
+<p align="center">
+  <img src="docs/screenshots/app-icon.png" alt="Open Clean Up" width="96" />
+</p>
+
 # open-clean-up
 
 [![CI](https://github.com/qjx12388/open-clean-up/actions/workflows/ci.yml/badge.svg)](https://github.com/qjx12388/open-clean-up/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-0.0.1-blue.svg)](https://github.com/qjx12388/open-clean-up/releases/tag/0.0.1)
+[![Release](https://img.shields.io/badge/release-v0.1.0-blue.svg)](https://github.com/qjx12388/open-clean-up/releases/tag/v0.1.0)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-000000.svg?logo=apple)](https://github.com/qjx12388/open-clean-up)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green.svg)](https://github.com/qjx12388/open-clean-up)
 
-Rust で書かれた高速・安全性最優先の macOS ディスククリーンアップ CLI および対話型 TUI です。Darwin APFS の低レベルシステムコール（`getattrlistbulk`、`AT_REALDEV`、`F_GETPATH`、`O_RESOLVE_BENEATH`、`AT_NODELETEBUSY`、`RENAME_EXCL`）を直接活用し、毎秒数百万エントリ級のスキャン性能を実現しながら、重要な macOS システムファイル・署名済みアプリ内部・iCloud スタブ・個人データを決して誤削除しない設計になっています。
+Rust で書かれた高速・安全性最優先の macOS ディスククリーンアップ **デスクトップアプリ（`Open Clean Up.app`）**、CLI、および対話型 TUI です。Darwin APFS の低レベルシステムコール（`getattrlistbulk`、`AT_REALDEV`、`F_GETPATH`、`O_RESOLVE_BENEATH`、`AT_NODELETEBUSY`、`RENAME_EXCL`）を直接活用し、毎秒数百万エントリ級のスキャン性能を実現しながら、重要な macOS システムファイル・署名済みアプリ内部・iCloud スタブ・個人データを決して誤削除しない設計になっています。
 
-> **デフォルトで安全：** 変更を伴う全コマンドは、`--apply` を明示しない限り完全に読み取り専用の **ドライラン（Dry-Run）プレビュー** として動作します。削除はデフォルトで **macOS ゴミ箱** へ移動し（追記専用監査ログと `open-clean-up restore`／`RENAME_EXCL` により安全に復元可能）、`--permanent` を明示した場合のみ完全削除を実行します。
+> **デフォルトで安全：** 変更を伴う全コマンドは、`--apply` を明示しない限り完全に読み取り専用の **ドライラン（Dry-Run）プレビュー** として動作します（デスクトップアプリ・TUI でも削除時は必ずキャンセル初期フォーカスの確認モーダルが表示されます）。削除はデフォルトで **macOS ゴミ箱** へ移動し（追記専用監査ログと `open-clean-up restore`／`RENAME_EXCL` により安全に復元可能）、明示的に指定した場合のみ完全削除を実行します。
 
 ---
 
 ## スクリーンショット
+
+### デスクトップアプリ（`Open Clean Up.app` — 純 Rust + GPUI）
+
+| スマートケア（Smart Care） | クリーンアップ＆インスペクタ（Cleanup） |
+| :---: | :---: |
+| ![GUI Smart Care](docs/screenshots/gui-smart-care-ja.png) | ![GUI Cleanup](docs/screenshots/gui-cleanup.png) |
+
+| スペースレンズ — バブル表示（Space Lens） | 不要ファイル — 大容量＆古いファイル（My Clutter） |
+| :---: | :---: |
+| ![GUI Space Lens](docs/screenshots/gui-space-lens.png) | ![GUI My Clutter](docs/screenshots/gui-my-clutter.png) |
+
+### CLI＆対話型 TUI（`open-clean-up`）
 
 | 対話型 TUI — Smart Cleanup | 対話型 TUI — Space Lens |
 | :---: | :---: |
@@ -28,9 +44,14 @@ Rust で書かれた高速・安全性最優先の macOS ディスククリー�
 
 ## 主な機能
 
-- **スマートクリーンアップと 43 の宣言的ルール**（4 カテゴリ：`SystemUserJunk` / `Developer` / `Browsers` / `Trash`、4 段階の影響度：`Safe` / `Moderate` / `Risky` / `Manual`）：
+- **ネイティブ macOS デスクトップアプリ（`Open Clean Up.app`）：**
+  - 純 Rust 製 **GPUI** デスクトップ UI（`#![forbid(unsafe_code)]`、Electron/WebView 不使用）、カスタム `AppIcon.icns` 同梱。
+  - **CleanMyMac 風の 7 モジュール**とショートカット操作：`スマートケア`（`⌘1`）、`クリーンアップ`（`⌘2`）、`パフォーマンス`（`⌘3`、安全なユーザー `LaunchAgents` の確認・切替およびメンテナンス）、`アプリ`（`⌘4`）、`不要ファイル`（`⌘5`、ソート可能な大容量・古いファイル＆4 段階 `BLAKE3` 重複検出）、`スペースレンズ`（`⌘6`、比例グロー発光バブル UI）、`復元と安全`（`⌘7`）。
+  - ネイティブ macOS メニューバー（`Open Clean Up`、`ファイル`、`編集`、`表示`、`ウインドウ`、`ヘルプ`）、標準ショートカット（`⌘R` 更新、`⌘M` 最小化、`⌃⌘F` フルスクリーン、`Esc` 取消）、タイトルバーダブルクリック拡大・復元、Dock 再オープン対応。
+  - **5 言語ライブ切替**（`English`、`简体中文`、`日本語`、`한국어`、`Español`）に対応し、選択内容は `config.toml` に保存されます。
+- **スマートクリーンアップと 45 の宣言的ルール**（4 カテゴリ：`SystemUserJunk` / `Developer` / `Browsers` / `Trash`、4 段階の影響度：`Safe` / `Moderate` / `Risky` / `Manual`）：
   - **システム＆ユーザージャンク（10 ルール）：** サードパーティ製アプリキャッシュ（`~/Library/Caches/*`、Apple 製および実行中アプリを自動除外）、ログ、クラッシュ診断レポート、Apple メールのキャッシュ添付ファイル（`Mail Downloads`）、24 時間超の `$TMPDIR` およびユーザー所有 `/private/tmp` ファイル、破損 `.plist` 検証、リンク切れ `LaunchAgents`、および root 権限オプトインのシステムキャッシュ/ログ。
-  - **開発者向けクリーンアップ（25 ルール、うち 15 個の `WholeDir` アトミックキャッシュ）：** Xcode（`DerivedData`、`DeviceSupport`、`Archives`、`CoreSimulator/Caches`）、Homebrew、Cargo（`registry/cache`、`registry/src`、`git/checkouts` — `~/.cargo/bin` や認証情報には一切触れません）、`npm`、`yarn`、`pnpm`、`bun`、`pip`、`uv`、SwiftPM、CocoaPods、Go（`go-build` と読み取り専用 `go/pkg/mod`）、Gradle、Maven、JetBrains IDE キャッシュ。Docker Desktop / OrbStack / Colima / CoreSimulator デバイス / Ollama / HuggingFace は安全のため `Manual`（サイズ表示と CLI 整理ヒントのみ）とし、直接 `rm -rf` しません。
+  - **開発者向けクリーンアップ（27 ルール、うち 15 個の `WholeDir` アトミックキャッシュ）：** Xcode（`DerivedData`、`DeviceSupport`、`Archives`、`CoreSimulator/Caches`）、Homebrew、Cargo（`registry/cache`、`registry/src`、`git/checkouts` — `~/.cargo/bin` や認証情報には一切触れません）、`npm`、`yarn`、`pnpm`、`bun`、`pip`、`uv`、SwiftPM、CocoaPods、Go（`go-build` と読み取り専用 `go/pkg/mod`）、Gradle、Maven、JetBrains IDE キャッシュ。Docker Desktop / OrbStack / Colima / CoreSimulator デバイス / Ollama / HuggingFace は安全のため `Manual`（サイズ表示と CLI 整理ヒントのみ）とし、直接 `rm -rf` しません。
   - **ブラウザキャッシュ専用クリーンアップ（6 ルール）：** Safari / Chrome / Arc / Edge / Brave / Firefox のディスク・コード・GPU・ServiceWorker キャッシュのみ対象。対象ブラウザの実行中は自動スキップします。
   - **ゴミ箱（2 ルール）：** `~/.Trash` およびマウント済みローカル書き込み可能外部ボリュームの `.Trashes/<uid>`。
 - **アプリ完全アンインストーラー＆孤立残存ファイル検出：**
@@ -38,7 +59,7 @@ Rust で書かれた高速・安全性最優先の macOS ディスククリー�
   - 全インストール済みアプリ横断で `<TeamID>.*` の `Group Containers` を参照カウントし、同一ベンダーの他アプリが残っている共有コンテナを保護します。
   - ネストされたヘルパー（`Contents/Library`、`LoginItems`、`Helpers`、`XPCServices`、`PlugIns`、`Frameworks`、`jbr`、JetBrains JCEF プラグイン）を浅くインデックス化し、共有ヘルパーを参照カウントして誤検出や他アプリ破壊を防止します。
   - `--reset`（`.app` 本体を残して設定・キャッシュのみ初期化）に対応し、`launchctl bootout` は `--apply` 実行かつ認可済み項目に対してのみ呼び出します。
-- **Space-Lens ディスク解析（`analyze`）：** Arena 構造の `DirNode` により APFS 物理割り当てサイズ（`alloc_bytes`）で集計・ハードリンク重複排除。TUI でのドリルダウン、ゴミ箱移動ステージング、Finder 表示（`o`）に対応。
+- **Space-Lens ディスク解析（`analyze`）：** Arena 構造の `DirNode` により APFS 物理割り当てサイズ（`alloc_bytes`）で集計・ハードリンク重複排除。GUI バブルおよび TUI でのドリルダウン、ゴミ箱移動ステージング、Finder 表示（`o`）に対応。
 - **大容量・古いファイル Top-K 検索（`large`）：** 有界最小ヒープ（`O(K * threads)` メモリ）により数百万パスをメモリに保持せず高速抽出。
 - **4 段階重複ファイル検索（`dupes`）：** サイズ分類 → `F_NOCACHE` 4 KiB 先頭+末尾 `blake3` → `F_NOCACHE` 128 KiB フル `blake3` → APFS クローンを考慮した解放可能バイト算出。必ず 1 コピー以上を保持し、同一 inode のハードリンク対を拒否（`I11`）。
 - **監査ジャーナルと `RENAME_EXCL` 安全復元（`restore`）：** 追記専用 JSONL ログ（`~/Library/Application Support/open-clean-up/audit/<tx-id>.jsonl`）を記録し、Darwin `renameatx_np(..., RENAME_EXCL)` により既存ファイルを絶対に上書きせず復元します。
@@ -61,7 +82,7 @@ Rust で書かれた高速・安全性最優先の macOS ディスククリー�
 
 ## セキュリティ・安全設計
 
-- **厳格な `unsafe` 隔離：** `ocu-safety`、`ocu-core`、`ocu-cli` のクレートルートで `#![forbid(unsafe_code)]` を強制。すべての Darwin システムコールおよび Foundation FFI は監査済みの最小クレート `ocu-sys` のみに隔離されています。
+- **厳格な `unsafe` 隔離：** `ocu-safety`、`ocu-core`、`ocu-cli`、`ocu-gui` のクレートルートで `#![forbid(unsafe_code)]` を強制。すべての Darwin システムコールおよび Foundation FFI は監査済みの最小クレート `ocu-sys` のみに隔離されています。
 - **偽造不可能な能力トークン（`DeletionPermit`）：** 削除エンジンは全フィールド非公開の `DeletionPermit<'a>` のみを受け取り、すべての不変条件を通過した `SafetyGate::authorize()` だけが発行できます。生の `PathBuf` は削除処理へ到達できません。
 
 ### 12 の安全不変条件（`I1`–`I12`）
@@ -81,9 +102,9 @@ Rust で書かれた高速・安全性最優先の macOS ディスククリー�
 | **I11** | ハードリンク罠・重複安全保護 | `(real_dev, ino)` によるサイズ重複排除；`AT_UNIQUE`（`nlink == 1`）保護；同一 inode 重複ペアの削除禁止 |
 | **I12** | ゴミ箱非ダウングレード＆上書き禁止復元 | `NSFileManager::trashItemAtURL` 失敗時に `unlink` へフォールバック**しない**；`--dry-run` は変更 syscall ゼロ；`restore` は `RENAME_EXCL` を使用 |
 
-### 敵対的 APFS テスト（`T1`–`T11`）
+### 敵対的 APFS ＆ ワークスペーステスト（`T1`–`T11`）
 
-ワークスペース全体で 62/62 テストが警告ゼロで合格。そのうち 11 個の隔離 APFS 敵対的テスト（`T1`–`T11`）では、直接/中間/壊れたシンボリックリンク脱出、`..` および serde 経由のパス探索、1,000 回並列 TOCTOU すり替え競合、APFS ケースフォールディング（`Straße`/`STRASSE`）、双方向 NFC/NFD、実機 SSV vs Data `AT_REALDEV` 分離、ハードリンク罠、署名バンドル内部遮断、子プロセスによるオープン FD 保護、クラウド/BSD フラグ、ゴミ箱 `0o500` 非ダウングレードおよび改ざんログ復元拒否を検証しています。
+ワークスペース全体で **94 テスト**が警告ゼロで合格。**27 個の GUI テスト**（状態管理、非英語時の処理中解除、多言語確認モーダル、メニューバー構造/チェック状態、隔離ワーカー実行）と 11 個の隔離 APFS 敵対的テスト（`T1`–`T11`）を含みます。
 
 ---
 
@@ -104,41 +125,67 @@ Apple Silicon（macOS 27.3.1、8 P-cores、APFS）での Criterion ベンチマ�
 
 ## インストール
 
-### 1. ビルド済み macOS Tarball（GitHub Release `0.0.1`）
+### 1. macOS デスクトップアプリ（`Open Clean Up.app` — GitHub Release `v0.1.0`）
 
-[`0.0.1` Release](https://github.com/qjx12388/open-clean-up/releases/tag/0.0.1) からお使いのアーキテクチャ向けアーカイブを取得できます：
+[`v0.1.0` Release](https://github.com/qjx12388/open-clean-up/releases/tag/v0.1.0) からお使いのアーキテクチャ向けアーカイブを取得できます：
 
-- **Apple Silicon (`arm64`):** `open-clean-up-0.0.1-aarch64-apple-darwin.tar.gz`
-- **Intel (`x86_64`):** `open-clean-up-0.0.1-x86_64-apple-darwin.tar.gz`
-- **Universal (`arm64` + `x86_64`):** `open-clean-up-0.0.1-universal-apple-darwin.tar.gz`
+- **Apple Silicon (`arm64`):** `Open-Clean-Up-0.1.0-aarch64-apple-darwin.app.zip`
+- **Intel (`x86_64`):** `Open-Clean-Up-0.1.0-x86_64-apple-darwin.app.zip`
+- **Universal (`arm64` + `x86_64`):** `Open-Clean-Up-0.1.0-universal-apple-darwin.app.zip`
 - **チェックサム:** `SHA256SUMS.txt`
 
 ```bash
-# 例：Universal バイナリのダウンロードと SHA-256 検証
-curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/0.0.1/open-clean-up-0.0.1-universal-apple-darwin.tar.gz
-curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/0.0.1/SHA256SUMS.txt
+# 例：Universal デスクトップアプリのダウンロードと SHA-256 検証
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/Open-Clean-Up-0.1.0-universal-apple-darwin.app.zip
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/SHA256SUMS.txt
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 
-tar -xzf open-clean-up-0.0.1-universal-apple-darwin.tar.gz
+ditto -x -k Open-Clean-Up-0.1.0-universal-apple-darwin.app.zip /Applications
+open -a "/Applications/Open Clean Up.app"
+```
+
+> **注意：** Release の `.app` バンドルは ad-hoc 署名済み（Apple Developer 公証なし）です。初回起動時に Gatekeeper の警告が表示された場合は、右クリック→「開く」を選択するか、`xattr -dr com.apple.quarantine "/Applications/Open Clean Up.app"` を実行してください。
+
+### 2. macOS CLI＆TUI（`open-clean-up` — GitHub Release `v0.1.0`）
+
+- **Apple Silicon (`arm64`):** `open-clean-up-0.1.0-aarch64-apple-darwin.tar.gz`
+- **Intel (`x86_64`):** `open-clean-up-0.1.0-x86_64-apple-darwin.tar.gz`
+- **Universal (`arm64` + `x86_64`):** `open-clean-up-0.1.0-universal-apple-darwin.tar.gz`
+- **チェックサム:** `SHA256SUMS.txt`
+
+```bash
+# 例：Universal CLI バイナリのダウンロードと SHA-256 検証
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/open-clean-up-0.1.0-universal-apple-darwin.tar.gz
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/SHA256SUMS.txt
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+
+tar -xzf open-clean-up-0.1.0-universal-apple-darwin.tar.gz
 install -m 755 open-clean-up /usr/local/bin/open-clean-up
 open-clean-up --version
 ```
 
-### 2. Cargo で直接インストール
+### 3. Cargo で CLI をインストール
 
 ```bash
 cargo install --git https://github.com/qjx12388/open-clean-up.git ocu-cli
 ```
 
-### 3. ソースからビルド
+### 4. ソースからビルド
 
 macOS、Xcode Command Line Tools、Rust 2024 edition（`rustc >= 1.99`）が必要です：
 
 ```bash
 git clone https://github.com/qjx12388/open-clean-up.git
 cd open-clean-up
+
+# CLI＆TUI をビルド
 cargo build --release
 ./target/release/open-clean-up doctor
+
+# デスクトップアプリをビルド・パッケージ・ad-hoc 署名
+./scripts/package-app.sh /Applications
+codesign --force --deep --sign - "/Applications/Open Clean Up.app"
+open -a "/Applications/Open Clean Up.app"
 ```
 
 ---
@@ -202,6 +249,9 @@ open-clean-up maintenance reset-quicklook --apply
 `protect_paths` は厳格な**追記専用（append-only）**であり、組み込みの不変 `HardDenylist` に保護パスを追加することしかできません。
 
 ```toml
+# オプション：デスクトップアプリの表示言語（"en"、"zh-CN"、"ja"、"ko"、"es"）
+language = "ja"
+
 # スキャン・削除対象から常に保護する追加パス（追記専用）
 protect_paths = [
   "~/Library/Caches/com.example.important-cache",
@@ -230,8 +280,9 @@ default_old_days = 90
 |---|---|---|
 | `ocu-sys` | 隔離 Darwin FFI のみ（`#![deny(unsafe_op_in_unsafe_fn)]`） | `getattrlistbulk`、`getattrlistat`、`openat`/`unlinkat`（`O_RESOLVE_BENEATH`、`AT_REALDEV`、`AT_NODELETEBUSY`、`AT_UNIQUE`）、`F_GETPATH`、`setiopolicy_np`、`libproc`、`NSFileManager::trashItemAtURL`、`renameatx_np(RENAME_EXCL)`、APFS スナップショット |
 | `ocu-safety` | `#![forbid(unsafe_code)]` | 不変 `HardDenylist`、NFC+ケースフォールディング正規化、`VerifiedRootDir`、署名バンドル/実行プロセス保護、偽造不可 `DeletionPermit<'a>`、`SafetyGate`、`T1`–`T11` 敵対的テスト |
-| `ocu-core` | `#![forbid(unsafe_code)]` | 並列 APFS スキャナ、43 の宣言的ルール（`WholeDir` + `ChildrenOf`）、Mach-O アプリ/ヘルパー索引＆孤立ファイル検出、Space-Lens Arena 解析、Top-K ヒープ、4 段階 `blake3` 重複検出、実行エンジン、JSONL 監査/復元、`doctor`＆メンテナンス |
+| `ocu-core` | `#![forbid(unsafe_code)]` | 並列 APFS スキャナ、45 の宣言的ルール（`WholeDir` + `ChildrenOf`）、Mach-O アプリ/ヘルパー索引＆孤立ファイル検出、Space-Lens Arena 解析、Top-K ヒープ、4 段階 `blake3` 重複検出、実行エンジン、JSONL 監査/復元、`doctor`、APFS 容量＆安全 `LaunchAgents` 検査、`AppConfig` 言語設定 |
 | `ocu-cli` | `#![forbid(unsafe_code)]` | `clap` CLI、グローバル `--json` 出力、サイズ/期間パーサー、キャンセル初期フォーカス確認モーダル＆RAII `TerminalGuard` を備えた 5 タブ `ratatui` TUI |
+| `ocu-gui` | `#![forbid(unsafe_code)]` | 純 Rust GPUI macOS デスクトップアプリ（`Open Clean Up.app`）、7 モジュール、スマートケア中心、Space Lens バブル配置、ネイティブメニューバー、ウィンドウ操作、カスタムアイコン、5 言語 i18n |
 
 ---
 

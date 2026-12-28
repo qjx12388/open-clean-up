@@ -1,20 +1,36 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Español](README.es.md)
 
+<p align="center">
+  <img src="docs/screenshots/app-icon.png" alt="Open Clean Up" width="96" />
+</p>
+
 # open-clean-up
 
 [![CI](https://github.com/qjx12388/open-clean-up/actions/workflows/ci.yml/badge.svg)](https://github.com/qjx12388/open-clean-up/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-0.0.1-blue.svg)](https://github.com/qjx12388/open-clean-up/releases/tag/0.0.1)
+[![Release](https://img.shields.io/badge/release-v0.1.0-blue.svg)](https://github.com/qjx12388/open-clean-up/releases/tag/v0.1.0)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-000000.svg?logo=apple)](https://github.com/qjx12388/open-clean-up)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green.svg)](https://github.com/qjx12388/open-clean-up)
 
-一款用 Rust 编写的高性能、安全优先的 macOS 磁盘清理命令行工具（CLI）与交互式终端界面（TUI）。项目直接构建在 Darwin APFS 原生系统调用之上（`getattrlistbulk`、`AT_REALDEV`、`F_GETPATH`、`O_RESOLVE_BENEATH`、`AT_NODELETEBUSY`、`RENAME_EXCL`），在实现每秒数百万条目级扫描吞吐的同时，通过强类型能力令牌与 12 条安全不变量确保绝不会误删 macOS 重要系统文件、已签名应用内部文件、iCloud 占位文件或用户个人数据。
+一款用 Rust 编写的高性能、安全优先的 macOS 磁盘清理**桌面应用（`Open Clean Up.app`）**、命令行工具（CLI）与交互式终端界面（TUI）。项目直接构建在 Darwin APFS 原生系统调用之上（`getattrlistbulk`、`AT_REALDEV`、`F_GETPATH`、`O_RESOLVE_BENEATH`、`AT_NODELETEBUSY`、`RENAME_EXCL`），在实现每秒数百万条目级扫描吞吐的同时，通过强类型能力令牌与 12 条安全不变量确保绝不会误删 macOS 重要系统文件、已签名应用内部文件、iCloud 占位文件或用户个人数据。
 
-> **默认安全：** 所有变更类命令在未显式传入 `--apply` 时均仅以**只读 Dry-Run 预览模式**运行；删除操作默认移动至 **macOS 废纸篓**（支持通过只追加审计日志与 `open-clean-up restore` 配合 `RENAME_EXCL` 安全恢复），仅在显式指定 `--permanent` 时才执行永久删除。
+> **默认安全：** 所有变更类命令在未显式传入 `--apply` 时均仅以**只读 Dry-Run 预览模式**运行（桌面应用与 TUI 中的所有危险操作均默认打开聚焦“取消”的确认弹窗）；删除操作默认移动至 **macOS 废纸篓**（支持通过只追加审计日志与 `open-clean-up restore` 配合 `RENAME_EXCL` 安全恢复），仅在显式请求时才执行永久删除。
 
 ---
 
 ## 界面预览
+
+### 桌面应用（`Open Clean Up.app` — 纯 Rust + GPUI）
+
+| 智能关怀中心（Smart Care） | 垃圾清理与检查器（Cleanup） |
+| :---: | :---: |
+| ![GUI Smart Care](docs/screenshots/gui-smart-care-zh.png) | ![GUI Cleanup](docs/screenshots/gui-cleanup.png) |
+
+| 空间透镜 — 交互气泡（Space Lens） | 我的杂项 — 大文件与旧文件（My Clutter） |
+| :---: | :---: |
+| ![GUI Space Lens](docs/screenshots/gui-space-lens.png) | ![GUI My Clutter](docs/screenshots/gui-my-clutter.png) |
+
+### CLI 与交互式 TUI（`open-clean-up`）
 
 | 交互式 TUI — 智能清理（Smart Cleanup） | 交互式 TUI — 空间透镜（Space Lens） |
 | :---: | :---: |
@@ -28,9 +44,14 @@
 
 ## 核心功能
 
-- **智能清理与 43 条声明式规则**：覆盖 4 大分类（`SystemUserJunk`、`Developer`、`Browsers`、`Trash`）与 4 级风险分层（`Safe`、`Moderate`、`Risky`、`Manual`）：
+- **原生 macOS 桌面应用（`Open Clean Up.app`）**：
+  - 纯 Rust **GPUI** 桌面界面（`#![forbid(unsafe_code)]`，零 Electron / WebView），内置定制 macOS 应用图标 `AppIcon.icns`。
+  - **7 大 CleanMyMac 风格功能模块**与快捷键导航：`智能关怀`（`⌘1`）、`垃圾清理`（`⌘2`）、`性能优化`（`⌘3`，支持安全查看与启停用户级 `LaunchAgents` 及系统维护）、`应用程序`（`⌘4`）、`我的杂项`（`⌘5`，可排序大文件/旧文件与四阶段 `BLAKE3` 查重）、`空间透镜`（`⌘6`，等比发光交互气泡视图）与 `恢复与安全`（`⌘7`）。
+  - 原生 macOS 菜单栏（`Open Clean Up`、`文件`、`编辑`、`视图`、`窗口`、`帮助`）、标准快捷键（`⌘R` 刷新、`⌘M` 最小化、`⌃⌘F` 全屏、`Esc` 取消）、标题栏双击放大/还原与 Dock 重新打开支持。
+  - **实时 5 语言界面切换**（`English`、`简体中文`、`日本語`、`한국어`、`Español`），可通过侧边栏语言按钮或菜单栏即时切换并持久化至 `config.toml`。
+- **智能清理与 45 条声明式规则**：覆盖 4 大分类（`SystemUserJunk`、`Developer`、`Browsers`、`Trash`）与 4 级风险分层（`Safe`、`Moderate`、`Risky`、`Manual`）：
   - **系统与用户垃圾（10 条规则）**：第三方应用缓存（`~/Library/Caches/*`，自动跳过 Apple 与正在运行的应用）、应用日志、崩溃诊断报告、Apple 邮件缓存附件（`Mail Downloads`）、超过 24 小时的 `$TMPDIR` 与用户拥有的 `/private/tmp` 临时文件、损坏 `.plist` 校验、失效 `LaunchAgents` 检测，以及需提权的系统缓存与日志。
-  - **开发者清理（25 条规则，含 15 个 `WholeDir` 原子化工具缓存）**：Xcode（`DerivedData`、`DeviceSupport`、`Archives`、`CoreSimulator/Caches`）、Homebrew、Cargo（`registry/cache`、`registry/src`、`git/checkouts`——绝不触碰 `~/.cargo/bin` 或凭证）、`npm`、`yarn`、`pnpm`、`bun`、`pip`、`uv`、SwiftPM、CocoaPods、Go（`go-build` 及只读权限 `go/pkg/mod`）、Gradle、Maven 与 JetBrains IDE 缓存。Docker Desktop、OrbStack、Colima、CoreSimulator 设备镜像、Ollama 与 HuggingFace 严格归为 `Manual` 仅展示大小与官方清理命令，绝不直接 `rm -rf`。
+  - **开发者清理（27 条规则，含 15 个 `WholeDir` 原子化工具缓存）**：Xcode（`DerivedData`、`DeviceSupport`、`Archives`、`CoreSimulator/Caches`）、Homebrew、Cargo（`registry/cache`、`registry/src`、`git/checkouts`——绝不触碰 `~/.cargo/bin` 或凭证）、`npm`、`yarn`、`pnpm`、`bun`、`pip`、`uv`、SwiftPM、CocoaPods、Go（`go-build` 及只读权限 `go/pkg/mod`）、Gradle、Maven 与 JetBrains IDE 缓存。Docker Desktop、OrbStack、Colima、CoreSimulator 设备镜像、Ollama 与 HuggingFace 严格归为 `Manual` 仅展示大小与官方清理命令，绝不直接 `rm -rf`。
   - **浏览器缓存清理（6 条规则，仅清缓存）**：Safari、Chrome、Arc、Edge、Brave、Firefox 的磁盘/代码/GPU/ServiceWorker 缓存，浏览器运行时自动跳过。
   - **废纸篓清理（2 条规则）**：`~/.Trash` 及本地可写外置卷的 `/Volumes/<vol>/.Trashes/<uid>`。
 - **应用彻底卸载与残留（孤立文件）查找**：
@@ -38,7 +59,7 @@
   - 跨全部已安装应用对 `<TeamID>.*` `Group Containers` 进行引用计数，只要同厂商其他应用仍在，即保留共享容器。
   - 浅层索引嵌套辅助组件（`Contents/Library`、`LoginItems`、`Helpers`、`XPCServices`、`PlugIns`、`Frameworks`、`jbr`、JetBrains JCEF 插件）并对共享 Helper 引用计数，彻底消除误报并防止单应用卸载破坏共享组件。
   - 支持 `--reset`（仅重置应用缓存/配置，保留 `.app` 本体），且仅在 `--apply` 且获批时才调用 `launchctl bootout` 卸载用户 LaunchAgent。
-- **空间透镜磁盘分析器（`analyze`）**：基于 Arena `DirNode` 按真实 APFS 物理分配字节数（`alloc_bytes`）汇总排序，硬链接去重，支持 TUI 交互式下钻、移入废纸篓及访达定位（`o`）。
+- **空间透镜磁盘分析器（`analyze`）**：基于 Arena `DirNode` 按真实 APFS 物理分配字节数（`alloc_bytes`）汇总排序，硬链接去重，支持 GUI 气泡与 TUI 交互式下钻、移入废纸篓及访达定位（`o`）。
 - **大文件与旧文件 Top-K 查找（`large`）**：采用有界最小堆（`O(K * threads)` 内存占用），无需将百万级路径驻留内存即可按大小与修改时间筛选。
 - **四阶段重复文件查找（`dupes`）**：精确大小分桶 → `F_NOCACHE` 4 KiB 头尾 `blake3` 哈希 → `F_NOCACHE` 128 KiB 全量 `blake3` 哈希 → APFS 克隆感知的可回收空间统计。强制至少保留 1 份副本并拦截同 inode 硬链接对（`I11`）。
 - **只追加审计日志与 `RENAME_EXCL` 安全恢复（`restore`）**：每次删除均记录到 `~/Library/Application Support/open-clean-up/audit/<tx-id>.jsonl`，恢复时通过 Darwin `renameatx_np(..., RENAME_EXCL)` 保证原子化且绝不覆盖已有目标文件。
@@ -61,7 +82,7 @@
 
 ## 安全架构
 
-- **严格的 `unsafe` 边界隔离**：`ocu-safety`、`ocu-core` 与 `ocu-cli` 均在 crate 根启用 `#![forbid(unsafe_code)]`，全部 Darwin 系统调用与 Foundation FFI 仅集中在经过审计的最小化 `ocu-sys` crate 中。
+- **严格的 `unsafe` 边界隔离**：`ocu-safety`、`ocu-core`、`ocu-cli` 与 `ocu-gui` 均在 crate 根启用 `#![forbid(unsafe_code)]`，全部 Darwin 系统调用与 Foundation FFI 仅集中在经过审计的最小化 `ocu-sys` crate 中。
 - **不可伪造的删除能力令牌**：所有删除执行器只接收字段全部私有的 `DeletionPermit<'a>`，该令牌**只能**由 `SafetyGate::authorize()` 在全部 12 条安全不变量通过后签发，原始 `PathBuf` 无法直接流入任何删除逻辑。
 
 ### 12 条安全不变量（`I1`–`I12`）
@@ -81,9 +102,9 @@
 | **I11** | 硬链接陷阱与重复文件防护 | 按 `(real_dev, ino)` 去重统计大小；内核 `AT_UNIQUE`（`nlink == 1`）守卫；禁止删除同 inode 硬链接重复对 |
 | **I12** | 废纸篓失败绝不降级删除与无覆盖恢复 | `NSFileManager::trashItemAtURL` 失败**绝不**回退到 `unlink`；`--dry-run` 零变更系统调用；`restore` 使用 `RENAME_EXCL` |
 
-### 对抗性文件系统测试（`T1`–`T11`）
+### 对抗性文件系统与工作区测试（`T1`–`T11`）
 
-全部 62 项工作区测试均零警告通过，其中包含 11 项隔离 APFS 对抗性安全测试（`T1`–`T11`），实测覆盖直接/中间/悬空符号链接逃逸、`..` 与 serde 反序列化路径穿越、1,000 次并发 TOCTOU 替换竞态、APFS 大小写折叠（`Straße`/`STRASSE`）、双向 NFC/NFD 规范化绕过、真实宿主 SSV 与 Data `AT_REALDEV` 分离、硬链接陷阱、签名应用包内部保护、子进程打开文件句柄占用拦截、云占位/BSD 标志拦截，以及废纸篓 `0o500` 权限失败不降级与篡改日志恢复拒绝。
+全部 **94 项工作区测试**均零警告通过，其中包含 **27 项 GUI 测试**（覆盖状态机、非英语加载态清除、弹窗多语言、菜单栏结构/勾选与隔离工作线程）以及 11 项隔离 APFS 对抗性安全测试（`T1`–`T11`），实测覆盖直接/中间/悬空符号链接逃逸、`..` 与 serde 反序列化路径穿越、1,000 次并发 TOCTOU 替换竞态、APFS 大小写折叠（`Straße`/`STRASSE`）、双向 NFC/NFD 规范化绕过、真实宿主 SSV 与 Data `AT_REALDEV` 分离、硬链接陷阱、签名应用包内部保护、子进程打开文件句柄占用拦截、云占位/BSD 标志拦截，以及废纸篓 `0o500` 权限失败不降级与篡改日志恢复拒绝。
 
 ---
 
@@ -104,41 +125,67 @@
 
 ## 安装方式
 
-### 1. 下载预编译 macOS 压缩包（GitHub Release `0.0.1`）
+### 1. macOS 桌面应用（`Open Clean Up.app` — GitHub Release `v0.1.0`）
 
-前往 [`0.0.1` Release 页面](https://github.com/qjx12388/open-clean-up/releases/tag/0.0.1) 下载对应架构的压缩包：
+前往 [`v0.1.0` Release 页面](https://github.com/qjx12388/open-clean-up/releases/tag/v0.1.0) 下载对应架构的应用包：
 
-- **Apple Silicon（`arm64`）：** `open-clean-up-0.0.1-aarch64-apple-darwin.tar.gz`
-- **Intel（`x86_64`）：** `open-clean-up-0.0.1-x86_64-apple-darwin.tar.gz`
-- **通用二进制（Universal）：** `open-clean-up-0.0.1-universal-apple-darwin.tar.gz`
+- **Apple Silicon（`arm64`）：** `Open-Clean-Up-0.1.0-aarch64-apple-darwin.app.zip`
+- **Intel（`x86_64`）：** `Open-Clean-Up-0.1.0-x86_64-apple-darwin.app.zip`
+- **通用二进制（Universal）：** `Open-Clean-Up-0.1.0-universal-apple-darwin.app.zip`
 - **校验文件：** `SHA256SUMS.txt`
 
 ```bash
-# 示例：下载 Universal 二进制并校验 SHA-256
-curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/0.0.1/open-clean-up-0.0.1-universal-apple-darwin.tar.gz
-curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/0.0.1/SHA256SUMS.txt
+# 示例：下载 Universal 桌面应用并校验 SHA-256
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/Open-Clean-Up-0.1.0-universal-apple-darwin.app.zip
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/SHA256SUMS.txt
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 
-tar -xzf open-clean-up-0.0.1-universal-apple-darwin.tar.gz
+ditto -x -k Open-Clean-Up-0.1.0-universal-apple-darwin.app.zip /Applications
+open -a "/Applications/Open Clean Up.app"
+```
+
+> **提示：** Release `.app` 应用包使用 ad-hoc 签名（未经过 Apple Developer 公证）。若首次打开时 macOS Gatekeeper 弹窗提示，请右键选择“打开”，或执行 `xattr -dr com.apple.quarantine "/Applications/Open Clean Up.app"`。
+
+### 2. macOS CLI 与 TUI（`open-clean-up` — GitHub Release `v0.1.0`）
+
+- **Apple Silicon（`arm64`）：** `open-clean-up-0.1.0-aarch64-apple-darwin.tar.gz`
+- **Intel（`x86_64`）：** `open-clean-up-0.1.0-x86_64-apple-darwin.tar.gz`
+- **通用二进制（Universal）：** `open-clean-up-0.1.0-universal-apple-darwin.tar.gz`
+- **校验文件：** `SHA256SUMS.txt`
+
+```bash
+# 示例：下载 Universal CLI 二进制并校验 SHA-256
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/open-clean-up-0.1.0-universal-apple-darwin.tar.gz
+curl -fsSLO https://github.com/qjx12388/open-clean-up/releases/download/v0.1.0/SHA256SUMS.txt
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+
+tar -xzf open-clean-up-0.1.0-universal-apple-darwin.tar.gz
 install -m 755 open-clean-up /usr/local/bin/open-clean-up
 open-clean-up --version
 ```
 
-### 2. 通过 Cargo 从 Git 安装
+### 3. 通过 Cargo 从 Git 安装 CLI
 
 ```bash
 cargo install --git https://github.com/qjx12388/open-clean-up.git ocu-cli
 ```
 
-### 3. 从源码编译
+### 4. 从源码编译
 
 需要 macOS、Xcode Command Line Tools 及 Rust 2024 edition（`rustc >= 1.99`）：
 
 ```bash
 git clone https://github.com/qjx12388/open-clean-up.git
 cd open-clean-up
+
+# 编译 CLI 与 TUI
 cargo build --release
 ./target/release/open-clean-up doctor
+
+# 编译、打包并 ad-hoc 签名桌面应用
+./scripts/package-app.sh /Applications
+codesign --force --deep --sign - "/Applications/Open Clean Up.app"
+open -a "/Applications/Open Clean Up.app"
 ```
 
 ---
@@ -202,6 +249,9 @@ open-clean-up maintenance reset-quicklook --apply
 `protect_paths` 严格采用**只追加（append-only）**语义：仅在内置不可变 `HardDenylist` 之上追加额外保护路径，绝不会削弱系统或个人数据保护规则。
 
 ```toml
+# 可选：桌面应用界面语言（"en"、"zh-CN"、"ja"、"ko"、"es"）
+language = "zh-CN"
+
 # 额外禁止扫描与删除的路径（只追加）
 protect_paths = [
   "~/Library/Caches/com.example.important-cache",
@@ -230,8 +280,9 @@ default_old_days = 90
 |---|---|---|
 | `ocu-sys` | 唯一允许隔离 Darwin FFI（`#![deny(unsafe_op_in_unsafe_fn)]`） | `getattrlistbulk`、`getattrlistat`、`openat`/`unlinkat`（`O_RESOLVE_BENEATH`、`AT_REALDEV`、`AT_NODELETEBUSY`、`AT_UNIQUE`）、`F_GETPATH`、`setiopolicy_np`、`libproc`、`NSFileManager::trashItemAtURL`、`renameatx_np(RENAME_EXCL)`、APFS 快照 |
 | `ocu-safety` | `#![forbid(unsafe_code)]` | 不可变 `HardDenylist`、NFC+大小写折叠规范化、`VerifiedRootDir`、签名包与运行进程守卫、不可伪造 `DeletionPermit<'a>`、`SafetyGate`、`T1`–`T11` 对抗测试集 |
-| `ocu-core` | `#![forbid(unsafe_code)]` | 并行 APFS 扫描器、43 条声明式规则（`WholeDir` + `ChildrenOf`）、Mach-O 应用与嵌套 Helper 索引及孤立文件检测、空间透镜 Arena 分析器、Top-K 堆、四阶段 `blake3` 查重器、执行器、JSONL 审计/恢复、`doctor` 与维护 |
+| `ocu-core` | `#![forbid(unsafe_code)]` | 并行 APFS 扫描器、45 条声明式规则（`WholeDir` + `ChildrenOf`）、Mach-O 应用与嵌套 Helper 索引及孤立文件检测、空间透镜 Arena 分析器、Top-K 堆、四阶段 `blake3` 查重器、执行器、JSONL 审计/恢复、`doctor`、APFS 容量与安全 `LaunchAgents` 检查、`AppConfig` 语言配置 |
 | `ocu-cli` | `#![forbid(unsafe_code)]` | `clap` 命令行接口、全局 `--json` 输出、大小/时长解析、带默认取消弹窗与 RAII `TerminalGuard` 的 5 标签页 `ratatui` 交互界面 |
+| `ocu-gui` | `#![forbid(unsafe_code)]` | 纯 Rust GPUI macOS 桌面应用（`Open Clean Up.app`），含 7 大模块、Smart Care 中心、空间透镜气泡布局、原生菜单栏、窗口控制、定制图标与 5 语言界面国际化 |
 
 ---
 
