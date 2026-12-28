@@ -1,7 +1,7 @@
 //! View 1: Smart Care unified hero scanner and 5-tile interactive dashboard grid.
 
 use crate::app::CleanUpApp;
-use crate::state::{AppsSubTab, NavSection, format_bytes};
+use crate::state::{AppsSubTab, NavSection, PerformanceSubTab, format_bytes};
 use crate::theme::{
     self, BORDER_SUBTLE, ButtonVariant, GRAD_APPLICATIONS, GRAD_CLEANUP, GRAD_MY_CLUTTER,
     GRAD_PERFORMANCE, GRAD_RESTORE_SAFETY, GRAD_SMART_CARE, GRAD_SPACE_LENS, TEXT_MUTED,
@@ -263,16 +263,42 @@ pub fn render(app: &CleanUpApp, cx: &mut Context<CleanUpApp>) -> impl IntoElemen
         this.navigate(NavSection::Applications, window, cx);
     }));
 
+    let (perf_crit, perf_warn, perf_procs, perf_logs) = state
+        .monitor_report
+        .as_ref()
+        .map(|r| {
+            (
+                r.critical_count,
+                r.warning_count,
+                r.abnormal_processes.len(),
+                r.error_logs.len(),
+            )
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let has_perf_alerts = perf_crit > 0 || perf_warn > 0 || perf_procs > 0;
     let tile_perf = dash_tile(
         "sc-tile-perf",
         locale.nav_label(NavSection::Performance),
         "⚡",
         GRAD_PERFORMANCE,
-        locale.fmt_user_agents(user_non_apple_agents as u64),
-        locale.fmt_tile_perf_sub(state.launch_agents.len() as u64, snapshot_count as u64),
+        if has_perf_alerts {
+            locale.fmt_sc_tile_perf_alerts(perf_crit, perf_warn)
+        } else {
+            locale.fmt_user_agents(user_non_apple_agents as u64)
+        },
+        if has_perf_alerts {
+            locale.fmt_sc_tile_perf_alerts_sub(perf_procs, perf_logs, user_non_apple_agents)
+        } else {
+            locale.fmt_tile_perf_sub(state.launch_agents.len() as u64, snapshot_count as u64)
+        },
         t.common_review,
     )
-    .on_click(cx.listener(|this, _, window, cx| {
+    .on_click(cx.listener(move |this, _, window, cx| {
+        this.state.perf_sub_tab = if has_perf_alerts {
+            PerformanceSubTab::Monitor
+        } else {
+            PerformanceSubTab::LaunchAgents
+        };
         this.navigate(NavSection::Performance, window, cx);
     }));
 
