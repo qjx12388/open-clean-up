@@ -2,6 +2,8 @@
 //! Uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` where supported, falling back to
 //! component-by-component `openat(O_NOFOLLOW | O_DIRECTORY)`.
 
+#![allow(clippy::unnecessary_cast)]
+
 use crate::constants::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::fs_ops::{DirHandle, DirHandleRef, MountInfo, RealStat};
 use crate::{MacOsCaps, SysError};

@@ -1,6 +1,8 @@
 //! Linux directory iteration backend implementing the same `read_dir_bulk_while` contract
 //! via `fcntl(F_DUPFD_CLOEXEC)` + `fdopendir` + `readdir` + `fstatat(AT_SYMLINK_NOFOLLOW)`.
 
+#![allow(clippy::unnecessary_cast)]
+
 use crate::SysError;
 use crate::bulk::{BulkAttrBuffer, BulkEntry, ObjType};
 use crate::constants::{DIR_MNTSTATUS_MNTPOINT, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};

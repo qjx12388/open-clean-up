@@ -820,7 +820,9 @@ mod tests {
     #[test]
     fn test_analyze_disk_rollup_and_topk_heap() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
+        let raw_home = fs::canonicalize(tmp.path()).unwrap();
+        let roots = PolicyRoots::for_sandbox(&raw_home, vec![]).unwrap();
+        let home = roots.home().to_path_buf();
         let root_dir = home.join("Workspace");
         fs::create_dir_all(root_dir.join("big/sub")).unwrap();
         fs::create_dir_all(root_dir.join("small")).unwrap();
@@ -837,7 +839,6 @@ mod tests {
         write_sized(root_dir.join("small/f3.bin"), 8_192);
         write_sized(root_dir.join("root.bin"), 16_384);
 
-        let roots = PolicyRoots::for_sandbox(&home, vec![]).unwrap();
         let gate = SafetyGate::with_processes(roots, RunningProcessSnapshot::empty()).unwrap();
         let verified =
             VerifiedRootDir::open(&root_dir, AllowlistScope::UserAnalysisRoot, &gate).unwrap();

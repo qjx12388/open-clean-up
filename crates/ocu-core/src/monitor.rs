@@ -2283,6 +2283,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_parse_ps_output_classifies_anomalies_and_protects_system() {
         let sample = "\
     1     0     0 Ss     0.1   27312 05-12:48:54 /sbin/launchd
@@ -2359,6 +2360,7 @@ Writes: 2147 MB dirtied
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_parse_unified_log_ndjson_burst_aggregation_and_noise_filtering() {
         let mut lines = String::new();
         for i in 0..12 {
