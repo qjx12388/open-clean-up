@@ -1,45 +1,82 @@
-//! macOS Darwin SDK constants verified directly against
-//! `$(xcrun --show-sdk-path)/usr/include/` on macOS 27.3.1 (arm64).
+//! Cross-platform filesystem/volume constants plus macOS Darwin SDK constants verified
+//! against `$(xcrun --show-sdk-path)/usr/include/` on macOS 27.3.1 (arm64).
+
+// --- Cross-platform POSIX file type bitmasks (st_mode) ---
+pub const S_IFMT: u16 = 0o170_000;
+pub const S_IFDIR: u16 = 0o040_000;
+pub const S_IFREG: u16 = 0o100_000;
+pub const S_IFLNK: u16 = 0o120_000;
 
 // --- sys/resource.h: I/O policy for dataless (iCloud/FileProvider) files ---
+#[cfg(unix)]
 pub const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
+#[cfg(unix)]
 pub const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+#[cfg(unix)]
 pub const IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT: libc::c_int = 0;
+#[cfg(unix)]
 pub const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: libc::c_int = 1;
 
-// --- sys/fcntl.h: open(2) / openat(2) flags ---
+// --- sys/fcntl.h: open(2) / openat(2) flags (Darwin values) ---
+#[cfg(target_os = "macos")]
 pub const O_RDONLY: libc::c_int = 0x0000;
+#[cfg(target_os = "macos")]
 pub const O_NONBLOCK: libc::c_int = 0x0000_0004;
+#[cfg(target_os = "macos")]
 pub const O_NOFOLLOW: libc::c_int = 0x0000_0100;
+#[cfg(target_os = "macos")]
 pub const O_RESOLVE_BENEATH: libc::c_int = 0x0000_1000;
+#[cfg(target_os = "macos")]
 pub const O_UNIQUE: libc::c_int = 0x0000_2000;
+#[cfg(target_os = "macos")]
 pub const O_EVTONLY: libc::c_int = 0x0000_8000;
+#[cfg(target_os = "macos")]
 pub const O_DIRECTORY: libc::c_int = 0x0010_0000;
+#[cfg(target_os = "macos")]
 pub const O_SYMLINK: libc::c_int = 0x0020_0000;
+#[cfg(target_os = "macos")]
 pub const O_CLOEXEC: libc::c_int = 0x0100_0000;
+#[cfg(target_os = "macos")]
 pub const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
 
-// --- sys/fcntl.h: *at(2) flags ---
+// --- sys/fcntl.h: *at(2) flags (Darwin values) ---
+#[cfg(target_os = "macos")]
 pub const AT_FDCWD: libc::c_int = -2;
+#[cfg(target_os = "macos")]
 pub const AT_EACCESS: libc::c_int = 0x0010;
+#[cfg(target_os = "macos")]
 pub const AT_SYMLINK_NOFOLLOW: libc::c_int = 0x0020;
+#[cfg(target_os = "macos")]
 pub const AT_REMOVEDIR: libc::c_int = 0x0080;
+#[cfg(target_os = "macos")]
 pub const AT_REALDEV: libc::c_int = 0x0200;
+#[cfg(target_os = "macos")]
 pub const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
+#[cfg(target_os = "macos")]
 pub const AT_RESOLVE_BENEATH: libc::c_int = 0x2000;
+#[cfg(target_os = "macos")]
 pub const AT_NODELETEBUSY: libc::c_int = 0x4000;
+#[cfg(target_os = "macos")]
 pub const AT_UNIQUE: libc::c_int = 0x8000;
 
-// --- sys/fcntl.h: fcntl(2) commands ---
+// --- sys/fcntl.h: fcntl(2) commands (Darwin values) ---
+#[cfg(target_os = "macos")]
 pub const F_NOCACHE: libc::c_int = 48;
+#[cfg(target_os = "macos")]
 pub const F_GETPATH: libc::c_int = 50;
+#[cfg(target_os = "macos")]
 pub const F_GETPATH_NOFIRMLINK: libc::c_int = 102;
 
-// --- sys/stdio.h: renameatx_np(2) flags ---
+// --- sys/stdio.h: renameatx_np(2) flags (Darwin values) ---
+#[cfg(target_os = "macos")]
 pub const RENAME_SECLUDE: libc::c_uint = 0x0000_0001;
+#[cfg(target_os = "macos")]
 pub const RENAME_SWAP: libc::c_uint = 0x0000_0002;
+#[cfg(target_os = "macos")]
 pub const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+#[cfg(target_os = "macos")]
 pub const RENAME_NOFOLLOW_ANY: libc::c_uint = 0x0000_0010;
+#[cfg(target_os = "macos")]
 pub const RENAME_RESOLVE_BENEATH: libc::c_uint = 0x0000_0020;
 
 // --- sys/stat.h: BSD user & superuser file flags (st_flags / ATTR_CMN_FLAGS) ---
@@ -147,7 +184,9 @@ pub const VCPLX: u32 = 10;
 
 // --- sys/proc_info.h / libproc.h ---
 pub const PROC_UID_ONLY: u32 = 4;
+#[cfg(target_os = "macos")]
 pub const PROC_PIDLISTFDS: libc::c_int = 1;
 pub const PROX_FDTYPE_VNODE: u32 = 1;
+#[cfg(target_os = "macos")]
 pub const PROC_PIDFDVNODEINFO: libc::c_int = 1;
 pub const PROC_PIDPATHINFO_MAXSIZE: usize = 4 * 1024;
